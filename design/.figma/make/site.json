@@ -1,0 +1,10 @@
+{
+  "description": "Streamline business quoting with an app that manages estimates, tracks recent quotes, and customizes details for efficient project cost planning.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
