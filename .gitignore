@@ -15,12 +15,13 @@ frontend/dist/
 frontend/node_modules/
 
 # =========================
-# Backend (NestJS)
+# Backend (.NET)
 # =========================
 
+backend/bin/
+backend/obj/
 backend/dist/
 backend/node_modules/
-backend/data/
 
 # =========================
 # Logs

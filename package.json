@@ -3,13 +3,12 @@
   "private": true,
   "version": "0.0.1",
   "workspaces": [
-    "frontend",
-    "backend"
+    "frontend"
   ],
   "scripts": {
     "dev:frontend": "npm run dev --workspace frontend",
-    "dev:backend": "npm run start:dev --workspace backend",
-    "build": "npm run build --workspace frontend && npm run build --workspace backend",
+    "dev:backend": "dotnet run --project backend/EstimateApp.Api.csproj",
+    "build": "npm run build --workspace frontend && dotnet build backend/EstimateApp.Api.csproj",
     "dev": "concurrently \"npm run dev:backend\" \"npm run dev:frontend\""
   },
   "devDependencies": {
