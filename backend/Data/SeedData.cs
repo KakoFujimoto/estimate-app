@@ -47,7 +47,7 @@ public static class SeedData
         admin.UpdatedBy = admin.Id;
 
         var units = new[] { "式", "ケ所", "m2", "m", "台", "個", "本", "人工" }
-            .Select(name => new Unit { CompaniesId = company.Id, Name = name })
+            .Select((name, i) => new Unit { CompaniesId = company.Id, Name = name, SortOrder = i + 1 })
             .ToDictionary(u => u.Name!);
         db.Units.AddRange(units.Values);
 
@@ -56,7 +56,7 @@ public static class SeedData
                 "電気工事", "給排水工事", "空調工事", "左官工事",
                 "大工工事", "塗装工事", "内装工事", "外構工事", "外装工事",
             }
-            .Select(name => new ConstructionType { CompaniesId = company.Id, Name = name });
+            .Select((name, i) => new ConstructionType { CompaniesId = company.Id, Name = name, SortOrder = i + 1 });
         db.ConstructionTypes.AddRange(constructionTypes);
 
         var constructionSites = new[]
@@ -64,7 +64,7 @@ public static class SeedData
                 "玄関", "リビング", "キッチン", "浴室", "洗面所", "トイレ", "廊下", "屋外",
                 "外周", "屋根", "執務室",
             }
-            .Select(name => new ConstructionSite { CompaniesId = company.Id, Name = name });
+            .Select((name, i) => new ConstructionSite { CompaniesId = company.Id, Name = name, SortOrder = i + 1 });
         db.ConstructionSites.AddRange(constructionSites);
 
         await db.SaveChangesAsync();
@@ -83,6 +83,12 @@ public static class SeedData
         var electric = Line(ctx, kitchen, null, 0, "電灯コンセント工事", "電気工事", "キッチン", 2, "ケ所", 7800, 11700);
         electric.Items[0].Memo1 = "ELPA-22B";
         Line(ctx, kitchen, electric, 1, "電灯工事", "電気工事", "トイレ", 1, "式", 50230, 75345);
+        // 子を持つ行はラベル項目: 自身の数量・単価は持たず、金額は子の合算
+        var electricItem = electric.Items[0];
+        electricItem.Amount = null;
+        electricItem.BasicUnitPrice = null;
+        electricItem.EstimatedUnitPrice = null;
+        electricItem.PlannedGrossProfitRate = null;
         Line(ctx, kitchen, null, 2, "内装仕上げ", "内装工事", "キッチン", 12, "m2", 8000, 12000);
 
         var reform = NewHeader(ctx, "B様邸 リフォーム工事", "EST-2026-002", "B様", "B様邸 外装リフォーム",

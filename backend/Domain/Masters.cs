@@ -1,12 +1,23 @@
-using System.ComponentModel.DataAnnotations;
+﻿using System.ComponentModel.DataAnnotations;
 
 namespace EstimateApp.Api.Domain;
 
+/// <summary>Company master rows that the user can reorder (units / construction types / sites).</summary>
+public interface IOrderedMaster
+{
+    int Id { get; set; }
+    int CompaniesId { get; set; }
+
+    /// <summary>Display order inside the company (ascending, 1-based). Maintained by the master screen.</summary>
+    int SortOrder { get; set; }
+}
+
 // units (単位)
-public abstract class UnitBase
+public abstract class UnitBase : IOrderedMaster
 {
     public int Id { get; set; }
     public int CompaniesId { get; set; }
+    public int SortOrder { get; set; }
 
     [MaxLength(100)]
     public string? Name { get; set; }
@@ -23,10 +34,11 @@ public class UnitDeleted : UnitBase, IDeletedRecord
 }
 
 // construction_types (工事種類)
-public abstract class ConstructionTypeBase
+public abstract class ConstructionTypeBase : IOrderedMaster
 {
     public int Id { get; set; }
     public int CompaniesId { get; set; }
+    public int SortOrder { get; set; }
 
     [MaxLength(100)]
     public string? Name { get; set; }
@@ -43,10 +55,11 @@ public class ConstructionTypeDeleted : ConstructionTypeBase, IDeletedRecord
 }
 
 // construction_sites (工事場所)
-public abstract class ConstructionSiteBase
+public abstract class ConstructionSiteBase : IOrderedMaster
 {
     public int Id { get; set; }
     public int CompaniesId { get; set; }
+    public int SortOrder { get; set; }
 
     [MaxLength(100)]
     public string? Name { get; set; }

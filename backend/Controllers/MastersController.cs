@@ -92,19 +92,28 @@ public class MastersController(AppDbContext db) : ApiControllerBase
     public async Task<ActionResult<List<UnitDto>>> Units() =>
         Ok(await db.Units.AsNoTracking()
             .Where(u => u.CompaniesId == CurrentCompanyId)
-            .OrderBy(u => u.Id)
-            .Select(u => new UnitDto { Id = u.Id, Name = u.Name })
+            .OrderBy(u => u.SortOrder).ThenBy(u => u.Id)
+            .Select(u => new UnitDto { Id = u.Id, Name = u.Name, SortOrder = u.SortOrder })
             .ToListAsync());
 
     [HttpPost("units")]
     [Authorize(Policy = "Admin")]
     public async Task<ActionResult<UnitDto>> CreateUnit([FromBody] UnitDto input)
     {
-        var entity = new Unit { CompaniesId = CurrentCompanyId, Name = input.Name };
+        var entity = new Unit
+        {
+            CompaniesId = CurrentCompanyId,
+            Name = input.Name,
+            SortOrder = await NextSortOrderAsync(db.Units),
+        };
         db.Units.Add(entity);
         await db.SaveChangesAsync();
-        return Ok(new UnitDto { Id = entity.Id, Name = entity.Name });
+        return Ok(new UnitDto { Id = entity.Id, Name = entity.Name, SortOrder = entity.SortOrder });
     }
+
+    [HttpPut("units/order")]
+    [Authorize(Policy = "Admin")]
+    public Task<ActionResult> ReorderUnits([FromBody] ReorderDto input) => ReorderAsync(db.Units, input);
 
     [HttpPut("units/{id:int}")]
     [Authorize(Policy = "Admin")]
@@ -118,7 +127,7 @@ public class MastersController(AppDbContext db) : ApiControllerBase
 
         entity.Name = input.Name;
         await db.SaveChangesAsync();
-        return Ok(new UnitDto { Id = entity.Id, Name = entity.Name });
+        return Ok(new UnitDto { Id = entity.Id, Name = entity.Name, SortOrder = entity.SortOrder });
     }
 
     [HttpDelete("units/{id:int}")]
@@ -146,9 +155,14 @@ public class MastersController(AppDbContext db) : ApiControllerBase
     public async Task<ActionResult<List<ConstructionTypeDto>>> ConstructionTypes() =>
         Ok(await db.ConstructionTypes.AsNoTracking()
             .Where(t => t.CompaniesId == CurrentCompanyId)
-            .OrderBy(t => t.Name)
-            .Select(t => new ConstructionTypeDto { Id = t.Id, Name = t.Name })
+            .OrderBy(t => t.SortOrder).ThenBy(t => t.Id)
+            .Select(t => new ConstructionTypeDto { Id = t.Id, Name = t.Name, SortOrder = t.SortOrder })
             .ToListAsync());
+
+    [HttpPut("construction-types/order")]
+    [Authorize(Policy = "Admin")]
+    public Task<ActionResult> ReorderConstructionTypes([FromBody] ReorderDto input) =>
+        ReorderAsync(db.ConstructionTypes, input);
 
     [HttpPost("construction-types")]
     [Authorize(Policy = "Admin")]
@@ -165,10 +179,15 @@ public class MastersController(AppDbContext db) : ApiControllerBase
             return ConflictMessage("同じ工事種類が既に登録されています");
         }
 
-        var entity = new ConstructionType { CompaniesId = CurrentCompanyId, Name = name };
+        var entity = new ConstructionType
+        {
+            CompaniesId = CurrentCompanyId,
+            Name = name,
+            SortOrder = await NextSortOrderAsync(db.ConstructionTypes),
+        };
         db.ConstructionTypes.Add(entity);
         await db.SaveChangesAsync();
-        return Ok(new ConstructionTypeDto { Id = entity.Id, Name = entity.Name });
+        return Ok(new ConstructionTypeDto { Id = entity.Id, Name = entity.Name, SortOrder = entity.SortOrder });
     }
 
     [HttpPut("construction-types/{id:int}")]
@@ -194,7 +213,7 @@ public class MastersController(AppDbContext db) : ApiControllerBase
 
         entity.Name = name;
         await db.SaveChangesAsync();
-        return Ok(new ConstructionTypeDto { Id = entity.Id, Name = entity.Name });
+        return Ok(new ConstructionTypeDto { Id = entity.Id, Name = entity.Name, SortOrder = entity.SortOrder });
     }
 
     [HttpDelete("construction-types/{id:int}")]
@@ -229,9 +248,14 @@ public class MastersController(AppDbContext db) : ApiControllerBase
     public async Task<ActionResult<List<ConstructionSiteDto>>> ConstructionSites() =>
         Ok(await db.ConstructionSites.AsNoTracking()
             .Where(s => s.CompaniesId == CurrentCompanyId)
-            .OrderBy(s => s.Name)
-            .Select(s => new ConstructionSiteDto { Id = s.Id, Name = s.Name })
+            .OrderBy(s => s.SortOrder).ThenBy(s => s.Id)
+            .Select(s => new ConstructionSiteDto { Id = s.Id, Name = s.Name, SortOrder = s.SortOrder })
             .ToListAsync());
+
+    [HttpPut("construction-sites/order")]
+    [Authorize(Policy = "Admin")]
+    public Task<ActionResult> ReorderConstructionSites([FromBody] ReorderDto input) =>
+        ReorderAsync(db.ConstructionSites, input);
 
     [HttpPost("construction-sites")]
     [Authorize(Policy = "Admin")]
@@ -248,10 +272,15 @@ public class MastersController(AppDbContext db) : ApiControllerBase
             return ConflictMessage("同じ工事場所が既に登録されています");
         }
 
-        var entity = new ConstructionSite { CompaniesId = CurrentCompanyId, Name = name };
+        var entity = new ConstructionSite
+        {
+            CompaniesId = CurrentCompanyId,
+            Name = name,
+            SortOrder = await NextSortOrderAsync(db.ConstructionSites),
+        };
         db.ConstructionSites.Add(entity);
         await db.SaveChangesAsync();
-        return Ok(new ConstructionSiteDto { Id = entity.Id, Name = entity.Name });
+        return Ok(new ConstructionSiteDto { Id = entity.Id, Name = entity.Name, SortOrder = entity.SortOrder });
     }
 
     [HttpPut("construction-sites/{id:int}")]
@@ -277,7 +306,7 @@ public class MastersController(AppDbContext db) : ApiControllerBase
 
         entity.Name = name;
         await db.SaveChangesAsync();
-        return Ok(new ConstructionSiteDto { Id = entity.Id, Name = entity.Name });
+        return Ok(new ConstructionSiteDto { Id = entity.Id, Name = entity.Name, SortOrder = entity.SortOrder });
     }
 
     [HttpDelete("construction-sites/{id:int}")]
@@ -419,6 +448,36 @@ public class MastersController(AppDbContext db) : ApiControllerBase
         }
 
         db.SoftDelete<User, UserDeleted>(user, CurrentUserId);
+        await db.SaveChangesAsync();
+        return NoContent();
+    }
+
+    // --------------------------------------------------------------- ordering
+    /// <summary>Sort order for a newly added master row: appended after the current last row.</summary>
+    private async Task<int> NextSortOrderAsync<T>(DbSet<T> set) where T : class, IOrderedMaster =>
+        (await set.Where(x => x.CompaniesId == CurrentCompanyId).MaxAsync(x => (int?)x.SortOrder) ?? 0) + 1;
+
+    /// <summary>
+    /// Applies a new display order. <c>Ids</c> must be exactly the company's rows (so a stale screen is
+    /// rejected instead of silently reshuffling rows added/removed elsewhere).
+    /// </summary>
+    private async Task<ActionResult> ReorderAsync<T>(DbSet<T> set, ReorderDto input) where T : class, IOrderedMaster
+    {
+        var rows = await set.Where(x => x.CompaniesId == CurrentCompanyId).ToListAsync();
+        var ids = input.Ids;
+        if (ids.Count != rows.Count
+            || ids.Distinct().Count() != ids.Count
+            || rows.Any(r => !ids.Contains(r.Id)))
+        {
+            return BadRequestMessage("一覧が更新されています。画面を再読み込みしてからやり直してください");
+        }
+
+        var byId = rows.ToDictionary(r => r.Id);
+        for (var i = 0; i < ids.Count; i++)
+        {
+            byId[ids[i]].SortOrder = i + 1;
+        }
+
         await db.SaveChangesAsync();
         return NoContent();
     }

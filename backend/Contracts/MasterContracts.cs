@@ -38,6 +38,9 @@ public class UnitDto
 {
     public int Id { get; set; }
 
+    /// <summary>Display order (read-only; change via the reorder endpoint).</summary>
+    public int SortOrder { get; set; }
+
     [Required, StringLength(100)]
     public string? Name { get; set; }
 }
@@ -46,6 +49,9 @@ public class ConstructionTypeDto
 {
     public int Id { get; set; }
 
+    /// <summary>Display order (read-only; change via the reorder endpoint).</summary>
+    public int SortOrder { get; set; }
+
     [Required, StringLength(100)]
     public string? Name { get; set; }
 }
@@ -53,6 +59,9 @@ public class ConstructionTypeDto
 public class ConstructionSiteDto
 {
     public int Id { get; set; }
+
+    /// <summary>Display order (read-only; change via the reorder endpoint).</summary>
+    public int SortOrder { get; set; }
 
     [Required, StringLength(100)]
     public string? Name { get; set; }
@@ -84,4 +93,11 @@ public class UserWriteDto
     public string? PhoneNumber { get; set; }
 
     public bool IsAdministrator { get; set; }
+}
+
+/// <summary>New display order of a master list: every id of the company, first = top.</summary>
+public class ReorderDto
+{
+    [Required]
+    public List<int> Ids { get; set; } = [];
 }
