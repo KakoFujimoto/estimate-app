@@ -6,9 +6,9 @@ import LoginPage from "./pages/LoginPage";
 import HomePage from "./pages/HomePage";
 import EstimateSetupPage from "./pages/EstimateSetupPage";
 import NewEstimatePage from "./pages/NewEstimatePage";
+import EstimateGridPrototypePage from "./pages/EstimateGridPrototypePage";
+import LayoutPrototypePage from "./pages/LayoutPrototypePage";
 import MasterPage from "./pages/MasterPage";
-import BindingsPage from "./pages/BindingsPage";
-import BindingEditorPage from "./pages/BindingEditorPage";
 
 function RequireAuth({ children }: { children: ReactElement }) {
   const { user, loading } = useAuth();
@@ -28,11 +28,10 @@ export default function App() {
       <Route index element={guarded(<HomePage />)} />
       <Route path="estimate-setup" element={guarded(<EstimateSetupPage />)} />
       <Route path="estimates/new" element={guarded(<NewEstimatePage />)} />
+      <Route path="estimates/prototype" element={guarded(<EstimateGridPrototypePage />)} />
+      <Route path="layout-prototype" element={guarded(<LayoutPrototypePage />)} />
       <Route path="estimates/:id" element={guarded(<NewEstimatePage />)} />
       <Route path="masters" element={guarded(<MasterPage />)} />
-      <Route path="bindings" element={guarded(<BindingsPage />)} />
-      <Route path="bindings/new" element={guarded(<BindingEditorPage />)} />
-      <Route path="bindings/:id" element={guarded(<BindingEditorPage />)} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
