@@ -8,29 +8,40 @@ import {
   type ChangeEvent,
   type CSSProperties,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { estimateApi, masterApi } from "../api/endpoints";
 import { useAuth } from "../auth/AuthContext";
+import { BackButton } from "../components/ui";
+import { UserMenu } from "../components/Screen";
+import { EstimateItemsGrid } from "../components/EstimateItemsGrid";
+import { ImportEstimateModal } from "../components/ImportEstimateModal";
+import { AddDiscountModal } from "../components/AddDiscountModal";
+import { ImportExcelModal } from "../components/ImportExcelModal";
 import {
   addChild,
   addRoot,
   calcTotals,
   depthMap,
   emptyRow,
+  insertSibling,
   lineAmount,
   lineCost,
+  labelKeys,
   moveBlockRelative,
   recalcPrice,
+  rollupAmounts,
   removeBlock,
   rowsFromDetailAsNew,
+  rowsFromEstimateAsGroup,
   rowsToInput,
 } from "../lib/estimateTree";
 import { rowsFromDetail } from "../lib/estimateTree";
 import type { LineRow } from "../lib/estimateTree";
-import { formatRate, formatYen, nz, toNumOrNull } from "../lib/format";
+import { formatYen, marginTone, nz, toNumOrNull } from "../lib/format";
 import { TAX_RATE_OPTIONS, taxRateLabel } from "../lib/taxRates";
-import type { EstimateDetailDto, UnitDto, UserDto } from "../types";
+import type { EstimateDetailDto, ImportExcelResultDto, UnitDto, UserDto } from "../types";
 
 type Tab = "basic" | "items" | "settings";
 
@@ -73,7 +84,7 @@ const LINE_COLUMNS: {
   width?: string | number;
   minWidth?: string | number;
 }[] = [
-  { label: "", width: 40, minWidth: 40 },
+  { label: "", width: 56, minWidth: 56 },
   { label: "項目名", width: NAME_COL_WIDTH, minWidth: NAME_COL_WIDTH },
   { label: "工事種類", width: WORK_COL_WIDTH, minWidth: WORK_COL_WIDTH },
   { label: "工事場所", width: WORK_COL_WIDTH, minWidth: WORK_COL_WIDTH },
@@ -87,7 +98,10 @@ const LINE_COLUMNS: {
   { label: "見積価格", minWidth: 80 },
   { label: "粗利率", minWidth: 56 },
   { label: "税率", minWidth: 64 },
+  // 行ホバー時の挿入ボタンを右端に浮かせるための幅0アンカー列
+  { label: "", width: 0, minWidth: 0 },
 ];
+const ACTION_COL_INDEX = LINE_COLUMNS.length - 1;
 
 const todayStr = (offsetDays = 0) => {
   const d = new Date();
@@ -99,14 +113,95 @@ const todayStr = (offsetDays = 0) => {
 const s = (v: string | number | null | undefined) => (v === null || v === undefined ? "" : String(v));
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : "エラーが発生しました");
 
+/**
+ * コンテナ内をマウスドラッグでスクロールできるようにするフック。
+ * フォーム入力・ボタン・並び替えハンドル上のドラッグは妨げない。
+ */
+function useDragScroll<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  const [dragging, setDragging] = useState(false);
+  const state = useRef({
+    down: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    scrollLeft: 0,
+    scrollTop: 0,
+  });
+
+  useEffect(() => {
+    const onMouseMove = (event: MouseEvent) => {
+      const s = state.current;
+      const el = ref.current;
+      if (!s.down || !el) return;
+      const dx = s.startX - event.clientX;
+      const dy = s.startY - event.clientY;
+      if (!s.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+      if (!s.moved) {
+        s.moved = true;
+        setDragging(true);
+      }
+      event.preventDefault();
+      el.scrollLeft = s.scrollLeft + dx;
+      el.scrollTop = s.scrollTop + dy;
+    };
+
+    const onMouseUp = () => {
+      if (!state.current.down) return;
+      state.current.down = false;
+      setDragging(false);
+    };
+
+    document.addEventListener("mousemove", onMouseMove);
+    document.addEventListener("mouseup", onMouseUp);
+    return () => {
+      document.removeEventListener("mousemove", onMouseMove);
+      document.removeEventListener("mouseup", onMouseUp);
+    };
+  }, []);
+
+  const onMouseDown = (event: ReactMouseEvent<T>) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('input, textarea, select, button, a, label, [draggable="true"]')) {
+      return;
+    }
+    const el = ref.current;
+    if (!el) return;
+    state.current = {
+      down: true,
+      moved: false,
+      startX: event.clientX,
+      startY: event.clientY,
+      scrollLeft: el.scrollLeft,
+      scrollTop: el.scrollTop,
+    };
+  };
+
+  const onClickCapture = (event: ReactMouseEvent<T>) => {
+    if (state.current.moved) {
+      event.preventDefault();
+      event.stopPropagation();
+      state.current.moved = false;
+    }
+  };
+
+  return { ref, dragging, onMouseDown, onClickCapture };
+}
+
 export default function NewEstimatePage() {
   const { id } = useParams();
   const editId = id ? Number(id) : null;
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
-  // 新規見積セットアップ画面から渡される初期値 (タイトル / 元にするテンプレート)
-  const setup = (location.state as { title?: string; templateId?: number | null } | null) ?? null;
+  // 新規見積セットアップ画面 / Excel取込から渡される初期値
+  const setup =
+    (location.state as {
+      title?: string;
+      templateId?: number | null;
+      imported?: ImportExcelResultDto | null;
+    } | null) ?? null;
   const { user } = useAuth();
 
   const [tab, setTab] = useState<Tab>("basic");
@@ -115,6 +210,12 @@ export default function NewEstimatePage() {
   const [savedFlash, setSavedFlash] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [discountOpen, setDiscountOpen] = useState(false);
+  const [excelImportOpen, setExcelImportOpen] = useState(false);
+  const [focusRowKey, setFocusRowKey] = useState<number | null>(null);
+  const [exportingExcel, setExportingExcel] = useState(false);
+  const [previewingPdf, setPreviewingPdf] = useState(false);
 
   const [units, setUnits] = useState<UnitDto[]>([]);
   const [workTypes, setWorkTypes] = useState<string[]>([]);
@@ -160,6 +261,7 @@ export default function NewEstimatePage() {
     null,
   );
   const nextKey = useRef(-1);
+  const dragScroll = useDragScroll<HTMLDivElement>();
 
   const defaultUnit = units[0]?.id ?? null;
 
@@ -207,6 +309,7 @@ export default function NewEstimatePage() {
 
   useEffect(() => {
     let alive = true;
+    rebaseline.current = true;
     setLoading(true);
     setError(null);
     (async () => {
@@ -228,6 +331,30 @@ export default function NewEstimatePage() {
         } else if (alive) {
           if (setup?.templateId) {
             apply(await estimateApi.get(setup.templateId), true);
+          } else if (setup?.imported) {
+            const firstUnitId = u[0]?.id ?? null;
+            const keyOf = new Map<number, number>();
+            for (const it of setup.imported.items) keyOf.set(it.clientKey, nextKey.current--);
+            const mapped: LineRow[] = setup.imported.items.map((it) => ({
+              ...emptyRow(
+                keyOf.get(it.clientKey)!,
+                it.parentClientKey !== null ? (keyOf.get(it.parentClientKey) ?? null) : null,
+                it.unitId ?? firstUnitId,
+                it.taxRate,
+              ),
+              name: it.name,
+              constructionType: it.constructionType,
+              constructionSite: it.constructionSite,
+              summary: it.summary,
+              memo1: it.memo1,
+              amount: it.amount,
+              basicUnitPrice: it.basicUnitPrice,
+              estimatedUnitPrice: it.estimatedUnitPrice,
+              isTaxExempt: it.isTaxExempt,
+              taxRate: String(it.taxRate),
+            }));
+            setRows(mapped);
+            setTab("items");
           } else {
             setRows([]);
             if (params.get("template") === "1") {
@@ -250,13 +377,43 @@ export default function NewEstimatePage() {
 
   const depths = useMemo(() => depthMap(rows), [rows]);
   const totals = useMemo(() => calcTotals(rows), [rows]);
+  // 子を持つ行はラベル項目 (金額は子の合算)。金額情報を持つのは末端の行だけ
+  const labels = useMemo(() => labelKeys(rows), [rows]);
+  const rollups = useMemo(() => rollupAmounts(rows), [rows]);
   const overallMarginPct =
     totals.subtotal > 0 ? (((totals.subtotal - totals.cost) / totals.subtotal) * 100).toFixed(1) : "0.0";
 
-  const selectedKeys = [...selected];
-  const selectedKey = selectedKeys.length === 1 ? selectedKeys[0] : null;
-  const selectedDepth = selectedKey === null ? -1 : (depths.get(selectedKey) ?? 0);
-  const canAddChild = selectedKey !== null && selectedDepth < 4;
+  // ---- 未保存の変更の検知 --------------------------------------------------
+  // 読込完了時・保存完了時の入力内容 (baseline) と現在の内容を比べる。
+  const snapshot = useMemo(() => JSON.stringify({ basic, settings, rows }), [basic, settings, rows]);
+  const latestSnapshot = useRef(snapshot);
+  latestSnapshot.current = snapshot;
+  const baseline = useRef<string | null>(null);
+  const rebaseline = useRef(true);
+  const [baselineTick, setBaselineTick] = useState(0);
+  useEffect(() => {
+    if (loading || !rebaseline.current) return;
+    rebaseline.current = false;
+    baseline.current = snapshot;
+  }, [loading, snapshot, baselineTick]);
+  /** 次の描画の入力内容を「保存済み」とみなす (状態更新と同じタイミングで呼ぶ) */
+  const markSaved = () => {
+    rebaseline.current = true;
+    setBaselineTick((t) => t + 1);
+  };
+  const isDirty = () => baseline.current !== null && baseline.current !== latestSnapshot.current;
+  const confirmDiscard = () => !isDirty() || window.confirm("保存されていない変更があります。破棄して移動しますか?");
+
+  // ブラウザのタブを閉じる/再読込するときの警告
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => {
+      if (!isDirty()) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, []);
 
   const patchRow = (key: number, patch: Partial<LineRow>, price?: "basic" | "rate" | "estimated") =>
     setRows((rs) =>
@@ -270,25 +427,54 @@ export default function NewEstimatePage() {
   const newRow = (parentKey: number | null) =>
     emptyRow(nextKey.current--, parentKey, defaultUnit, defaultTaxRate);
 
+  /** 追加した行の項目名へフォーカスを移す (rows 更新後に反映) */
+  const pendingFocusKey = useRef<number | null>(null);
+  useEffect(() => {
+    const key = pendingFocusKey.current;
+    if (key === null) return;
+    pendingFocusKey.current = null;
+    const idx = rows.findIndex((r) => r.key === key);
+    if (idx < 0) return;
+    document
+      .querySelector<HTMLElement>(`[data-grid-row="${idx}"][data-grid-column="0"]`)
+      ?.focus({ preventScroll: false });
+  }, [rows]);
+
   const addRootItem = () => {
-    setRows((rs) => addRoot(rs, newRow(null)));
+    const row = newRow(null);
+    pendingFocusKey.current = row.key;
+    setRows((rs) => addRoot(rs, row));
   };
 
-  const addChildItem = () => {
-    if (selectedKey === null || selectedDepth >= 4) return;
-    setRows((rs) => addChild(rs, selectedKey, newRow(selectedKey)));
-    setSelected(new Set());
+  /** 行ホバーの「↑挿入 / ↓挿入」: 対象行と同じ階層に空行を挿入 */
+  const insertNear = (refKey: number, position: "before" | "after") => {
+    const row = newRow(null);
+    pendingFocusKey.current = row.key;
+    setRows((rs) => insertSibling(rs, refKey, row, position));
+  };
+
+  /** 行ホバーの「子追加」: 対象行の直下 (末尾の子) に子項目を追加 */
+  const addChildTo = (parentKey: number) => {
+    if ((depths.get(parentKey) ?? 0) >= 4) return;
+    const row = newRow(parentKey);
+    pendingFocusKey.current = row.key;
+    setRows((rs) => addChild(rs, parentKey, row));
   };
 
   const removeSelected = () => {
     if (selected.size === 0) return;
-    setRows((rs) => {
-      let next = rs;
-      for (const key of selected) {
-        if (next.some((r) => r.key === key)) next = removeBlock(next, key);
-      }
-      return next;
-    });
+    let next = rows;
+    for (const key of selected) {
+      if (next.some((r) => r.key === key)) next = removeBlock(next, key);
+    }
+    // 子項目も一緒に消えるため、実際に消える件数を確認ダイアログに出す
+    const removed = rows.length - next.length;
+    const message =
+      removed > selected.size
+        ? `選択した${selected.size}件を削除しますか?\n子項目を含め、合計${removed}件の明細が削除されます。`
+        : `選択した${removed}件の明細を削除しますか?`;
+    if (!window.confirm(`${message}\n(「保存」を押すまでは確定しません)`)) return;
+    setRows(next);
     setSelected(new Set());
   };
 
@@ -337,7 +523,7 @@ export default function NewEstimatePage() {
 
   /** 保存済みの見積を複製 (新しい見積番号で別の見積として作成) して、その編集画面へ移動 */
   const copyEstimate = async () => {
-    if (editId === null) return;
+    if (editId === null || !confirmDiscard()) return;
     setError(null);
     try {
       const copied = await estimateApi.copy(editId, { asTemplate: false });
@@ -395,6 +581,7 @@ export default function NewEstimatePage() {
         navigate(`/estimates/${created.id}`, { replace: true });
       } else {
         apply(await estimateApi.update(editId, dto));
+        markSaved();
         setSavedFlash(true);
         window.setTimeout(() => setSavedFlash(false), 2000);
         try {
@@ -450,7 +637,10 @@ export default function NewEstimatePage() {
   const taxOptions = [...TAX_RATE_OPTIONS];
 
   return (
-    <div className="flex min-h-screen flex-col" style={{ background: "var(--color-bg)" }}>
+    <div
+      className={`flex flex-col ${tab === "items" ? "h-screen overflow-hidden" : "min-h-screen"}`}
+      style={{ background: "var(--color-bg)" }}
+    >
       {/* Header */}
       <header
         style={{
@@ -458,16 +648,14 @@ export default function NewEstimatePage() {
           borderBottom: "1px solid var(--color-border)",
         }}
       >
-        <div className="mx-auto flex h-14 max-w-screen-xl items-center justify-between px-6">
+        <div className="flex h-14 w-full items-center justify-between px-6">
           <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={() => navigate("/")}
-              className="flex items-center gap-2 text-sm"
-              style={{ color: "var(--color-text-secondary)" }}
-            >
-              ← ホーム
-            </button>
+            <BackButton
+              label="ホーム"
+              onClick={() => {
+                if (confirmDiscard()) navigate("/");
+              }}
+            />
             <div style={{ width: 1, height: 18, background: "var(--color-border)" }} />
             <h1 className="text-sm font-semibold" style={{ color: "var(--color-text)" }}>
               {editId === null ? "新規見積作成" : "見積編集"}
@@ -513,35 +701,97 @@ export default function NewEstimatePage() {
                 テンプレートとして保存
               </button>
             )}
-            <button
-              type="button"
-              className="rounded-lg px-4 py-2 text-sm"
-              style={{
-                border: "1.5px solid var(--color-border)",
-                color: "var(--color-text-secondary)",
-              }}
-              title="準備中"
-            >
-              PDFプレビュー
-            </button>
+            {editId !== null && (
+              <button
+                type="button"
+                disabled={exportingExcel}
+                onClick={async () => {
+                  if (
+                    isDirty() &&
+                    !window.confirm("未保存の変更があります。保存済みの内容で Excel を出力しますか？")
+                  ) {
+                    return;
+                  }
+                  setError(null);
+                  setExportingExcel(true);
+                  try {
+                    const label = basic.title || basic.estimateName || `estimate_${editId}`;
+                    await estimateApi.downloadExcel(editId, `御見積書_${label}.xlsx`);
+                    flashNotice("Excel 帳票を出力しました");
+                  } catch (e) {
+                    setError(errMsg(e));
+                  } finally {
+                    setExportingExcel(false);
+                  }
+                }}
+                className="rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-60"
+                style={{
+                  border: "1.5px solid var(--color-primary)",
+                  color: "var(--color-primary)",
+                  background: "var(--color-surface)",
+                }}
+              >
+                {exportingExcel ? "出力中..." : "Excel出力"}
+              </button>
+            )}
+            {editId !== null && (
+              <button
+                type="button"
+                disabled={previewingPdf}
+                onClick={async () => {
+                  if (
+                    isDirty() &&
+                    !window.confirm("未保存の変更があります。保存済みの内容で PDF をプレビューしますか？")
+                  ) {
+                    return;
+                  }
+                  setError(null);
+                  setPreviewingPdf(true);
+                  try {
+                    const blob = await estimateApi.fetchPdfBlob(editId);
+                    const url = URL.createObjectURL(blob);
+                    const win = window.open(url, "_blank", "noopener");
+                    if (!win) {
+                      setError("ポップアップがブロックされました。ブラウザの設定で許可してください");
+                    }
+                    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+                  } catch (e) {
+                    setError(errMsg(e));
+                  } finally {
+                    setPreviewingPdf(false);
+                  }
+                }}
+                className="rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-60"
+                style={{
+                  border: "1.5px solid var(--color-border)",
+                  color: "var(--color-text)",
+                  background: "var(--color-surface)",
+                }}
+              >
+                {previewingPdf ? "生成中..." : "PDFプレビュー"}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void save()}
               disabled={saving}
-              className="rounded-lg px-4 py-2 text-sm font-semibold text-white transition-colors disabled:opacity-60"
+              // 「保存」「保存中...」「保存しました ✓」で幅が変わらないよう最長の文言に合わせた固定幅にする
+              className="inline-block w-[9.5rem] rounded-lg py-2 text-center text-sm font-semibold text-white transition-colors disabled:opacity-60"
               style={{
                 background: savedFlash ? "var(--color-accent)" : "var(--color-primary)",
               }}
             >
               {saving ? "保存中..." : savedFlash ? "保存しました ✓" : "保存"}
             </button>
+            <div className="h-[18px] w-px bg-border" />
+            <UserMenu beforeLogout={confirmDiscard} />
           </div>
         </div>
       </header>
 
       {/* Summary bar */}
       <div style={{ background: "var(--color-primary)" }}>
-        <div className="mx-auto flex max-w-screen-xl flex-wrap items-center gap-8 px-6 py-3">
+        <div className="flex w-full flex-wrap items-center gap-8 px-6 py-3">
           {(
             [
               { label: "原価合計", value: formatYen(totals.cost) },
@@ -552,7 +802,7 @@ export default function NewEstimatePage() {
             ] as const
           ).map((item) => (
             <div key={item.label} className="flex items-center gap-2">
-              <span className="text-xs" style={{ color: "rgba(255,255,255,0.5)" }}>
+              <span className="text-xs" style={{ color: "rgba(255,255,255,0.8)" }}>
                 {item.label}
               </span>
               <span
@@ -560,17 +810,21 @@ export default function NewEstimatePage() {
                 style={{
                   color:
                     "margin" in item && item.margin
-                      ? parseFloat(overallMarginPct) >= 50
-                        ? "#4ADE80"
-                        : parseFloat(overallMarginPct) >= 45
-                          ? "#FCD34D"
-                          : "#F87171"
+                      ? marginTone(parseFloat(overallMarginPct)).colorOnDark
                       : "highlight" in item && item.highlight
                         ? "#FFFFFF"
-                        : "rgba(255,255,255,0.75)",
+                        : "rgba(255,255,255,0.9)",
                   fontFamily: "var(--font-mono)",
                 }}
+                title={
+                  "margin" in item && item.margin ? marginTone(parseFloat(overallMarginPct)).label : undefined
+                }
               >
+                {"margin" in item && item.margin && (
+                  <span aria-hidden="true" className="mr-1 text-[0.65rem]">
+                    {marginTone(parseFloat(overallMarginPct)).mark}
+                  </span>
+                )}
                 {item.value}
               </span>
             </div>
@@ -585,7 +839,7 @@ export default function NewEstimatePage() {
           borderBottom: "1px solid var(--color-border)",
         }}
       >
-        <div className="mx-auto flex max-w-screen-xl gap-0 px-6">
+        <div className="flex w-full gap-0 px-6">
           {(
             [
               ["basic", "基本情報"],
@@ -597,12 +851,10 @@ export default function NewEstimatePage() {
               key={key}
               type="button"
               onClick={() => setTab(key)}
-              className="border-b-2 px-5 py-3.5 text-sm font-medium transition-colors"
-              style={{
-                borderColor: tab === key ? "var(--color-primary)" : "transparent",
-                color: tab === key ? "var(--color-primary)" : "var(--color-muted)",
-                background: "transparent",
-              }}
+              aria-current={tab === key ? "page" : undefined}
+              className={`px-5 py-3.5 text-sm font-medium transition-colors ${
+                tab === key ? "bg-primary text-white" : "text-text-secondary hover:bg-bg hover:text-text"
+              }`}
             >
               {label}
             </button>
@@ -611,7 +863,7 @@ export default function NewEstimatePage() {
       </div>
 
       {error && (
-        <div className="mx-auto w-full max-w-screen-xl px-6 pt-4">
+        <div className="w-full px-6 pt-4">
           <div
             className="rounded-lg px-4 py-3 text-sm"
             style={{ background: "#FDECEA", color: "var(--color-danger)" }}
@@ -621,9 +873,15 @@ export default function NewEstimatePage() {
         </div>
       )}
 
-      <main className="mx-auto w-full max-w-screen-xl flex-1 px-6 py-8">
+      <main
+        className={
+          tab === "items"
+            ? "flex min-h-0 w-full flex-1 flex-col overflow-hidden"
+            : "mx-auto w-full max-w-3xl flex-1 px-6 py-8"
+        }
+      >
         {tab === "basic" && (
-          <div className="max-w-[48.3rem]">
+          <div>
             <div
               className="rounded-xl p-6"
               style={{
@@ -732,13 +990,13 @@ export default function NewEstimatePage() {
                   type="date"
                 />
                 <InputField
-                  label="工事始期"
+                  label="工事開始日"
                   value={basic.constructionStartDate}
                   onChange={(v) => setB("constructionStartDate", v)}
                   type="date"
                 />
                 <InputField
-                  label="工事終期"
+                  label="工事終了日"
                   value={basic.constructionEndDate}
                   onChange={(v) => setB("constructionEndDate", v)}
                   type="date"
@@ -777,7 +1035,7 @@ export default function NewEstimatePage() {
         )}
 
         {tab === "settings" && (
-          <div className="max-w-[40rem] space-y-4">
+          <div className="space-y-4">
             <div
               className="rounded-xl p-6"
               style={{
@@ -816,190 +1074,93 @@ export default function NewEstimatePage() {
         )}
 
         {tab === "items" && (
-          <div>
-            <div className="mb-4 flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={addRootItem}
-                  className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium text-white"
-                  style={{ background: "var(--color-primary)" }}
-                >
-                  + 親項目を追加
-                </button>
-                <button
-                  type="button"
-                  onClick={addChildItem}
-                  disabled={!canAddChild}
-                  className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40"
-                  style={{
-                    border: "1.5px solid var(--color-border)",
-                    color: "var(--color-text)",
-                  }}
-                  title={
-                    selectedDepth === 4
-                      ? "階層は最大5階層です"
-                      : selectedKeys.length !== 1
-                        ? "子項目を追加する項目を1つだけ選択してください"
-                        : "選択した項目の直下に追加"
-                  }
-                >
-                  + 子項目を追加
-                </button>
-                {selected.size > 0 && (
-                  <button
-                    type="button"
-                    onClick={removeSelected}
-                    className="rounded-lg px-3 py-2 text-xs font-medium"
-                    style={{
-                      color: "var(--color-danger)",
-                      border: "1.5px solid var(--color-danger)",
-                    }}
-                  >
-                    選択を削除
-                  </button>
-                )}
-              </div>
-              <p className="text-xs" style={{ color: "var(--color-muted)" }}>
-                左端のハンドルをドラッグして並べ替え
-              </p>
-            </div>
-
-            <div
-              className="overflow-hidden rounded-xl"
-              style={{
-                background: "var(--color-surface)",
-                border: "1px solid var(--color-border)",
-              }}
-            >
-              <div className="overflow-x-auto">
-                <table
-                  className="text-xs"
-                  style={{ tableLayout: "fixed", minWidth: 1400, width: "100%" }}
-                  onKeyDown={handleGridKeyDown}
-                >
-                  <colgroup>
-                    {LINE_COLUMNS.map((col, i) => (
-                      <col
-                        key={`col-${i}`}
-                        style={{
-                          width: col.width,
-                          minWidth: col.minWidth,
-                        }}
-                      />
-                    ))}
-                  </colgroup>
-                  <thead>
-                    <tr style={{ background: "var(--color-bg)" }}>
-                      {LINE_COLUMNS.map((col, i) => (
-                        <th
-                          key={`${col.label}-${i}`}
-                          className={`whitespace-nowrap px-2 py-3 font-medium ${i === 0 ? "w-8" : "text-left"} ${
-                            [6, 8, 9, 10, 11, 12].includes(i) ? "text-right" : ""
-                          } ${i === 13 ? "text-center" : ""}`}
-                          style={{
-                            color: "var(--color-muted)",
-                            borderBottom: "1px solid var(--color-border)",
-                          }}
-                        >
-                          {col.label}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map((row, idx) => (
-                      <ItemRow
-                        key={row.key}
-                        row={row}
-                        depth={depths.get(row.key) ?? 0}
-                        rowIndex={idx}
-                        isLast={idx === rows.length - 1}
-                        selected={selected.has(row.key)}
-                        units={units}
-                        workTypes={workTypes}
-                        workPlaces={workPlaces}
-                        taxRates={taxOptions}
-                        isDragging={draggedKey === row.key}
-                        dropPosition={
-                          dragTarget?.key === row.key ? dragTarget.position : null
-                        }
-                        onSelect={(checked) => toggleSelect(row.key, checked)}
-                        onChange={(patch, price) => patchRow(row.key, patch, price)}
-                        onDragStart={() => setDraggedKey(row.key)}
-                        onDragOver={(position) => setDragTarget({ key: row.key, position })}
-                        onDrop={(position) => moveItem(row.key, position)}
-                        onDragEnd={() => {
-                          setDraggedKey(null);
-                          setDragTarget(null);
-                        }}
-                      />
-                    ))}
-                    {rows.length === 0 && (
-                      <tr>
-                        <td
-                          colSpan={14}
-                          className="px-6 py-14 text-center text-sm"
-                          style={{ color: "var(--color-muted)" }}
-                        >
-                          明細がありません。「親項目を追加」から作成してください。
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                  <tfoot>
-                    <tr
-                      style={{
-                        background: "var(--color-bg)",
-                        borderTop: "2px solid var(--color-border)",
-                      }}
-                    >
-                      <td
-                        colSpan={9}
-                        className="px-4 py-3 text-right text-xs font-semibold"
-                        style={{ color: "var(--color-text-secondary)" }}
-                      >
-                        合計
-                      </td>
-                      <td
-                        className="px-3 py-3 text-right font-semibold"
-                        style={{ color: "var(--color-text)", fontFamily: "var(--font-mono)" }}
-                      >
-                        {formatYen(totals.cost)}
-                      </td>
-                      <td />
-                      <td
-                        className="px-3 py-3 text-right font-bold"
-                        style={{ color: "var(--color-primary)", fontFamily: "var(--font-mono)" }}
-                      >
-                        {formatYen(totals.subtotal)}
-                      </td>
-                      <td
-                        className="px-3 py-3 text-right font-semibold"
-                        style={{
-                          fontFamily: "var(--font-mono)",
-                          color:
-                            parseFloat(overallMarginPct) >= 50
-                              ? "var(--color-accent)"
-                              : parseFloat(overallMarginPct) >= 45
-                                ? "var(--color-text)"
-                                : "var(--color-warning)",
-                        }}
-                      >
-                        {overallMarginPct}%
-                      </td>
-                      <td />
-                    </tr>
-                  </tfoot>
-                </table>
-              </div>
-            </div>
-            <p className="mt-2 text-xs" style={{ color: "var(--color-muted)" }}>
-              粗利率（全体） {formatRate(totals.grossProfitRate)} ／ 税込合計 {formatYen(totals.total)}
-            </p>
-          </div>
+          <EstimateItemsGrid
+            rows={rows}
+            onChangeRows={setRows}
+            units={units}
+            workTypes={workTypes}
+            workPlaces={workPlaces}
+            taxRates={taxOptions}
+            defaultUnitId={defaultUnit}
+            defaultTaxRate={defaultTaxRate}
+            nextKeyRef={nextKey}
+            onOpenImportEstimate={() => setImportOpen(true)}
+            onOpenAddDiscount={() => setDiscountOpen(true)}
+            onOpenImportExcel={() => setExcelImportOpen(true)}
+            focusRowKey={focusRowKey}
+            className="min-h-0 flex-1"
+          />
         )}
       </main>
+
+      <ImportEstimateModal
+        open={importOpen}
+        excludeId={editId}
+        onClose={() => setImportOpen(false)}
+        onImported={(detail) => {
+          const imported = rowsFromEstimateAsGroup(detail, () => nextKey.current--, defaultTaxRate, defaultUnit);
+          setRows((prev) => [...prev, ...imported]);
+          if (imported.length > 0) {
+            setFocusRowKey(imported[0].key);
+            flashNotice(`「${imported[0].name}」から ${detail.items.length} 件の明細を取り込みました`);
+          }
+        }}
+      />
+
+      <AddDiscountModal
+        open={discountOpen}
+        baseSubtotal={totals.subtotal}
+        onClose={() => setDiscountOpen(false)}
+        onAdd={({ name, amount }) => {
+          const shikiUnit = units.find((u) => u.name === "式")?.id ?? defaultUnit;
+          const key = nextKey.current--;
+          const discountRow: LineRow = {
+            ...emptyRow(key, null, shikiUnit, 0),
+            name,
+            amount: "1",
+            basicUnitPrice: "0",
+            estimatedUnitPrice: String(-amount),
+            isTaxExempt: true,
+            taxRate: "0",
+          };
+          setRows((prev) => [...prev, discountRow]);
+          setFocusRowKey(key);
+          flashNotice(`値引「${name}」（${formatYen(-amount)}）を追加しました`);
+        }}
+      />
+
+      <ImportExcelModal
+        open={excelImportOpen}
+        mode="append"
+        onClose={() => setExcelImportOpen(false)}
+        onConfirmed={(res) => {
+          const keyOf = new Map<number, number>();
+          for (const it of res.items) keyOf.set(it.clientKey, nextKey.current--);
+          const mapped: LineRow[] = res.items.map((it) => ({
+            ...emptyRow(
+              keyOf.get(it.clientKey)!,
+              it.parentClientKey !== null ? (keyOf.get(it.parentClientKey) ?? null) : null,
+              it.unitId ?? defaultUnit,
+              it.taxRate,
+            ),
+            name: it.name,
+            constructionType: it.constructionType,
+            constructionSite: it.constructionSite,
+            summary: it.summary,
+            memo1: it.memo1,
+            amount: it.amount,
+            basicUnitPrice: it.basicUnitPrice,
+            estimatedUnitPrice: it.estimatedUnitPrice,
+            isTaxExempt: it.isTaxExempt,
+            taxRate: String(it.taxRate),
+          }));
+          setRows((prev) => [...prev, ...mapped]);
+          if (mapped.length > 0) {
+            setFocusRowKey(mapped[0].key);
+            flashNotice(`Excel から ${mapped.length} 件の明細を取り込みました`);
+          }
+        }}
+      />
     </div>
   );
 }
@@ -1049,6 +1210,8 @@ function InputField({
 function ItemRow({
   row,
   depth,
+  isLabel,
+  rolled,
   rowIndex,
   isLast,
   selected,
@@ -1059,6 +1222,9 @@ function ItemRow({
   isDragging,
   dropPosition,
   onSelect,
+  onInsertBefore,
+  onInsertAfter,
+  onAddChild,
   onChange,
   onDragStart,
   onDragOver,
@@ -1067,6 +1233,10 @@ function ItemRow({
 }: {
   row: LineRow;
   depth: number;
+  /** 子を持つ行。数量・単価を持たず、金額は子の合算 */
+  isLabel: boolean;
+  /** ラベル項目の合算 (末端は自身の値と同じ) */
+  rolled: { cost: number; amount: number };
   rowIndex: number;
   isLast: boolean;
   selected: boolean;
@@ -1077,16 +1247,31 @@ function ItemRow({
   isDragging: boolean;
   dropPosition: "before" | "after" | null;
   onSelect: (checked: boolean) => void;
+  onInsertBefore: () => void;
+  onInsertAfter: () => void;
+  onAddChild: () => void;
   onChange: (patch: Partial<LineRow>, price?: "basic" | "rate" | "estimated") => void;
   onDragStart: () => void;
   onDragOver: (position: "before" | "after") => void;
   onDrop: (position: "before" | "after") => void;
   onDragEnd: () => void;
 }) {
-  const cost = lineCost(row);
-  const est = lineAmount(row);
+  // ラベル項目は子の合算、末端は自身の数量×単価
+  const cost = isLabel ? rolled.cost : lineCost(row);
+  const est = isLabel ? rolled.amount : lineAmount(row);
   const margin =
     est > 0 ? Math.round(((est - cost) / est) * 1000) / 10 : 0;
+
+  /** ラベル項目で入力を持たないセルの表示 */
+  const labelBlank = (
+    <span
+      className="block text-center text-xs"
+      style={{ color: "var(--color-muted)" }}
+      title="子項目を持つため、金額は子項目の合算で表示されます"
+    >
+      -
+    </span>
+  );
 
   const cellStyle: CSSProperties = {
     borderBottom: isLast ? "none" : "1px solid var(--color-border)",
@@ -1099,6 +1284,7 @@ function ItemRow({
 
   return (
     <tr
+      className="group"
       style={{
         opacity: isDragging ? 0.45 : 1,
         borderTop: dropPosition === "before" ? "2px solid var(--color-accent)" : undefined,
@@ -1115,29 +1301,35 @@ function ItemRow({
         onDrop(event.clientY < bounds.top + bounds.height / 2 ? "before" : "after");
       }}
     >
-      <td className="px-2 py-2.5 text-center" style={cellStyle}>
-        <div className="flex items-center justify-center gap-2">
-          <span
-            draggable
-            onDragStart={(event) => {
-              event.dataTransfer.effectAllowed = "move";
-              event.dataTransfer.setData("text/plain", String(row.key));
-              onDragStart();
-            }}
-            onDragEnd={onDragEnd}
-            className="cursor-grab select-none active:cursor-grabbing"
-            style={{ color: "var(--color-muted)" }}
-            title="ドラッグして並べ替え"
-          >
-            <DragHandleIcon />
-          </span>
+      {/* 選択セル: ハンドルより右側のセル全面をチェックボックスの当たり判定にする */}
+      <td className="relative p-0" style={cellStyle}>
+        <span
+          draggable
+          onDragStart={(event) => {
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("text/plain", String(row.key));
+            onDragStart();
+          }}
+          onDragEnd={onDragEnd}
+          className="absolute inset-y-0 left-0 flex w-6 select-none items-center justify-center cursor-grab active:cursor-grabbing"
+          style={{ color: "var(--color-muted)" }}
+          title="ドラッグして並べ替え"
+        >
+          <DragHandleIcon />
+        </span>
+        <label
+          className="absolute inset-y-0 left-6 right-0 flex cursor-pointer items-center justify-center"
+          title="選択"
+        >
           <input
             type="checkbox"
             checked={selected}
             onChange={(e) => onSelect(e.target.checked)}
+            aria-label={`${row.name || "項目"}を選択`}
+            className="h-4 w-4"
             style={{ accentColor: "var(--color-primary)" }}
           />
-        </div>
+        </label>
       </td>
       <td
         className="px-2 py-2.5"
@@ -1147,7 +1339,7 @@ function ItemRow({
         }}
       >
         <div className="estimate-grid-name-scroll">
-          <div className="estimate-grid-name-inner">
+          <div className={`estimate-grid-name-inner ${isLabel ? "font-semibold" : ""}`}>
             {depth > 0 && (
               <span className="shrink-0" style={{ color: "var(--color-border-strong)" }}>
                 └
@@ -1201,15 +1393,22 @@ function ItemRow({
         />
       </td>
       <td className="px-1.5 py-2.5 text-right" style={cellStyle}>
-        <ItemInput
-          value={row.amount}
-          onChange={(v) => onChange({ amount: String(v) })}
-          numeric
-          rowIndex={rowIndex}
-          columnIndex={5}
-        />
+        {isLabel ? (
+          labelBlank
+        ) : (
+          <ItemInput
+            value={row.amount}
+            onChange={(v) => onChange({ amount: String(v) })}
+            numeric
+            rowIndex={rowIndex}
+            columnIndex={5}
+          />
+        )}
       </td>
       <td className="overflow-hidden px-1.5 py-2.5" style={cellStyle}>
+        {isLabel ? (
+          labelBlank
+        ) : (
         <select
           value={row.unitId ?? ""}
           onChange={(e) =>
@@ -1227,16 +1426,21 @@ function ItemRow({
             </option>
           ))}
         </select>
+        )}
       </td>
       <td className="px-3 py-2.5 text-right" style={cellStyle}>
-        <ItemInput
-          value={row.basicUnitPrice}
-          onChange={(v) => onChange({ basicUnitPrice: String(v) }, "basic")}
-          numeric
-          price
-          rowIndex={rowIndex}
-          columnIndex={7}
-        />
+        {isLabel ? (
+          labelBlank
+        ) : (
+          <ItemInput
+            value={row.basicUnitPrice}
+            onChange={(v) => onChange({ basicUnitPrice: String(v) }, "basic")}
+            numeric
+            price
+            rowIndex={rowIndex}
+            columnIndex={7}
+          />
+        )}
       </td>
       <td
         className="px-3 py-2.5 text-right"
@@ -1249,14 +1453,18 @@ function ItemRow({
         {formatYen(cost)}
       </td>
       <td className="px-3 py-2.5 text-right" style={cellStyle}>
-        <ItemInput
-          value={row.estimatedUnitPrice}
-          onChange={(v) => onChange({ estimatedUnitPrice: String(v) }, "estimated")}
-          numeric
-          price
-          rowIndex={rowIndex}
-          columnIndex={8}
-        />
+        {isLabel ? (
+          labelBlank
+        ) : (
+          <ItemInput
+            value={row.estimatedUnitPrice}
+            onChange={(v) => onChange({ estimatedUnitPrice: String(v) }, "estimated")}
+            numeric
+            price
+            rowIndex={rowIndex}
+            columnIndex={8}
+          />
+        )}
       </td>
       <td
         className="px-3 py-2.5 text-right font-semibold"
@@ -1273,17 +1481,19 @@ function ItemRow({
         style={{
           ...cellStyle,
           fontFamily: "var(--font-mono)",
-          color:
-            margin >= 50
-              ? "var(--color-accent)"
-              : margin >= 45
-                ? "var(--color-text)"
-                : "#E67E22",
+          color: marginTone(margin).color,
         }}
+        title={marginTone(margin).label}
       >
+        <span aria-hidden="true" className="mr-1 text-[0.65rem]">
+          {marginTone(margin).mark}
+        </span>
         {margin.toFixed(1)}%
       </td>
       <td className="px-3 py-2.5 text-center" style={cellStyle}>
+        {isLabel ? (
+          labelBlank
+        ) : (
         <select
           value={row.isTaxExempt ? 0 : Number(row.taxRate) || 0}
           onChange={(e) => {
@@ -1304,8 +1514,69 @@ function ItemRow({
             </option>
           ))}
         </select>
+        )}
+      </td>
+      {/* 行ホバー (またはキーボードフォーカス) で出る挿入ボタン。幅0のアンカーから右端に浮かせる */}
+      <td
+        className="p-0"
+        style={{
+          ...cellStyle,
+          position: "sticky",
+          right: 0,
+          width: 0,
+          overflow: "visible",
+          background: "transparent",
+        }}
+      >
+        <div className="pointer-events-none absolute right-2 top-1/2 z-10 flex -translate-y-1/2 items-center gap-1 rounded-lg border border-border bg-surface/95 px-1.5 py-1 opacity-0 shadow-sm transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+          <RowActionButton
+            label="↑挿入"
+            title="この行の上に、同じ階層の項目を挿入"
+            onClick={onInsertBefore}
+          />
+          <RowActionButton
+            label="↓挿入"
+            title={
+              depth === 0
+                ? "この行(子項目を含む)の下に、最上位の項目を挿入"
+                : "この行(子項目を含む)の下に、同じ階層の項目を挿入"
+            }
+            onClick={onInsertAfter}
+          />
+          <RowActionButton
+            label="子追加"
+            title={depth >= 4 ? "階層は最大5階層です" : "この行の直下に子項目を追加"}
+            disabled={depth >= 4}
+            onClick={onAddChild}
+          />
+        </div>
       </td>
     </tr>
+  );
+}
+
+function RowActionButton({
+  label,
+  title,
+  disabled,
+  onClick,
+}: {
+  label: string;
+  title: string;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      disabled={disabled}
+      onClick={onClick}
+      className="whitespace-nowrap rounded border border-border bg-surface px-2 py-1 text-xs font-medium text-text-secondary transition-colors hover:bg-bg disabled:opacity-40"
+    >
+      {label}
+    </button>
   );
 }
 

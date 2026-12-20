@@ -81,9 +81,66 @@ export function rowsFromDetailAsNew(d: EstimateDetailDto): LineRow[] {
   }));
 }
 
+/**
+ * 既存見積を見出し行 (depth 0) + 配下明細として新規複製する。
+ * 最大5階層 (depth 0..4) を超える行は depth 4 に収まるよう親をクランプする。
+ */
+export function rowsFromEstimateAsGroup(
+  detail: EstimateDetailDto,
+  allocKey: () => number,
+  defaultTaxRate: number,
+  defaultUnitId: number | null,
+): LineRow[] {
+  const groupKey = allocKey();
+  const groupTitle = (detail.title || detail.estimateName || "無題の見積").trim();
+  const groupRow: LineRow = {
+    ...emptyRow(groupKey, null, defaultUnitId, defaultTaxRate),
+    name: groupTitle,
+    summary: detail.estimateNumber ? `見積番号: ${detail.estimateNumber}` : "",
+  };
+
+  const sourceRows = rowsFromDetail(detail);
+  if (sourceRows.length === 0) return [groupRow];
+
+  const keyOf = new Map<number, number>();
+  for (const r of sourceRows) keyOf.set(r.key, allocKey());
+
+  // 元見積内での深さを計算し、見出し行の配下 (+1) に入れたときに depth 4 を超えないよう親を補正する
+  const srcDepths = depthMap(sourceRows);
+  const srcByKey = new Map(sourceRows.map((r) => [r.key, r]));
+
+  const imported: LineRow[] = sourceRows.map((r) => {
+    const newKey = keyOf.get(r.key)!;
+    let mappedParentKey: number;
+    if (r.parentKey === null || !keyOf.has(r.parentKey)) {
+      mappedParentKey = groupKey;
+    } else {
+      // 見出し行が depth 0 になるため、元の深さ d は d+1 になる。d+1 > 4 なら祖先を辿って depth 3 相当の親にぶら下げる
+      let pKey: number | null = r.parentKey;
+      while (pKey !== null && (srcDepths.get(pKey) ?? 0) + 1 >= 4) {
+        const pRow = srcByKey.get(pKey);
+        pKey = pRow ? pRow.parentKey : null;
+      }
+      mappedParentKey = pKey !== null && keyOf.has(pKey) ? keyOf.get(pKey)! : groupKey;
+    }
+    return {
+      ...r,
+      key: newKey,
+      id: null,
+      unitId: r.unitId ?? defaultUnitId,
+      parentKey: mappedParentKey,
+    };
+  });
+
+  return [groupRow, ...imported];
+}
+
 export function rowsToInput(rows: LineRow[]): EstimateLineInputDto[] {
+  const labels = labelKeys(rows);
   return rows.map((r, index) => {
-    const rate = toNumOrNull(r.rate);
+    // 子を持つ行 (ラベル項目) は数量・単価を持たない
+    const isLabel = labels.has(r.key);
+    const rate = isLabel ? null : toNumOrNull(r.rate);
     return {
       id: r.id,
       clientKey: r.key,
@@ -94,10 +151,10 @@ export function rowsToInput(rows: LineRow[]): EstimateLineInputDto[] {
       summary: nz(r.summary),
       memo1: nz(r.memo1),
       memo2: nz(r.memo2),
-      amount: toNumOrNull(r.amount),
+      amount: isLabel ? null : toNumOrNull(r.amount),
       unitId: r.unitId,
-      basicUnitPrice: toIntOrNull(r.basicUnitPrice),
-      estimatedUnitPrice: toIntOrNull(r.estimatedUnitPrice),
+      basicUnitPrice: isLabel ? null : toIntOrNull(r.basicUnitPrice),
+      estimatedUnitPrice: isLabel ? null : toIntOrNull(r.estimatedUnitPrice),
       plannedGrossProfitRate: rate === null ? null : clamp(Math.round(rate * 10) / 1000, 0, 0.999),
       isStatutoryWelfareExpenses: r.isStatutoryWelfareExpenses,
       isTaxExempt: r.isTaxExempt,
@@ -148,6 +205,17 @@ export function addChild(rows: LineRow[], parentKey: number, row: LineRow): Line
   if (i < 0) return rows;
   const end = blockEnd(rows, i);
   return [...rows.slice(0, end), { ...row, parentKey }, ...rows.slice(end)];
+}
+
+/**
+ * refKey の行と同じ階層 (同じ親) に行を挿入する。
+ * "after" は refKey の子孫ブロックの後ろ (= 兄弟として次の位置) に入れる。
+ */
+export function insertSibling(rows: LineRow[], refKey: number, row: LineRow, position: "before" | "after"): LineRow[] {
+  const i = rows.findIndex((r) => r.key === refKey);
+  if (i < 0) return rows;
+  const at = position === "before" ? i : blockEnd(rows, i);
+  return [...rows.slice(0, at), { ...row, parentKey: rows[i].parentKey }, ...rows.slice(at)];
 }
 
 export function removeBlock(rows: LineRow[], key: number): LineRow[] {
@@ -265,24 +333,67 @@ export interface Totals {
   grossProfitRate: number;
 }
 
+/**
+ * 子を持つ行 = ラベル項目。自身の数量・単価・税率は持たず、金額は子 (末端) の合算で表す。
+ * 金額情報を持つのは子を持たない行 (末端) だけ。
+ */
+export function labelKeys(rows: LineRow[]): Set<number> {
+  const keys = new Set<number>();
+  for (const r of rows) if (r.parentKey !== null) keys.add(r.parentKey);
+  return keys;
+}
+
+/** 行ごとの原価・見積金額。末端は自身の値、ラベル項目は配下の末端の合算 */
+export function rollupAmounts(rows: LineRow[]): Map<number, { cost: number; amount: number }> {
+  const labels = labelKeys(rows);
+  const acc = new Map<number, { cost: number; amount: number }>();
+  const result = new Map<number, { cost: number; amount: number }>();
+  // フラット配列は親→子の順なので、末尾から処理すると子が必ず先に確定する
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    const own = labels.has(r.key)
+      ? (acc.get(r.key) ?? { cost: 0, amount: 0 })
+      : { cost: lineCost(r), amount: lineAmount(r) };
+    result.set(r.key, own);
+    if (r.parentKey !== null) {
+      const p = acc.get(r.parentKey) ?? { cost: 0, amount: 0 };
+      acc.set(r.parentKey, { cost: p.cost + own.cost, amount: p.amount + own.amount });
+    }
+  }
+  return result;
+}
+
 export function calcTotals(rows: LineRow[]): Totals {
   let cost = 0;
   let subtotal = 0;
   let welfare = 0;
+  let positiveTotal = 0;
+  let discountTotal = 0;
   const taxable = new Map<number, number>();
+  const labels = labelKeys(rows);
   for (const r of rows) {
+    if (labels.has(r.key)) continue; // ラベル項目は子の合算なので二重計上しない
     const a = lineAmount(r);
     cost += lineCost(r);
     subtotal += a;
     if (r.isStatutoryWelfareExpenses) welfare += a;
-    if (!r.isTaxExempt) {
-      const rate = toNumOrNull(r.taxRate) ?? 0;
-      taxable.set(rate, (taxable.get(rate) ?? 0) + a);
+    if (a < 0) {
+      // マイナス値引行は行ごとの税率を使わず、正の小計の構成比で自動按分する
+      discountTotal += a;
+    } else {
+      positiveTotal += a;
+      if (!r.isTaxExempt) {
+        const rate = toNumOrNull(r.taxRate) ?? 0;
+        taxable.set(rate, (taxable.get(rate) ?? 0) + a);
+      }
     }
   }
   let tax = 0;
   taxable.forEach((sum, rate) => {
-    tax += Math.floor((sum * rate) / 100);
+    const allocatedDiscount =
+      discountTotal < 0 && positiveTotal > 0 ? discountTotal * (sum / positiveTotal) : 0;
+    const adjusted = Math.max(0, sum + allocatedDiscount);
+    tax += Math.floor((adjusted * rate) / 100);
   });
   return {
     cost,
@@ -296,16 +407,10 @@ export function calcTotals(rows: LineRow[]): Totals {
 
 /** estimated amount per root line including all descendants (科目内訳) */
 export function rootSummary(rows: LineRow[]): { key: number; name: string; amount: number }[] {
-  const out: { key: number; name: string; amount: number }[] = [];
-  let current: { key: number; name: string; amount: number } | null = null;
-  for (const r of rows) {
-    if (r.parentKey === null) {
-      current = { key: r.key, name: r.name, amount: 0 };
-      out.push(current);
-    }
-    if (current) current.amount += lineAmount(r);
-  }
-  return out;
+  const rollup = rollupAmounts(rows);
+  return rows
+    .filter((r) => r.parentKey === null)
+    .map((r) => ({ key: r.key, name: r.name, amount: rollup.get(r.key)?.amount ?? 0 }));
 }
 
 /** Keep unit price / gross profit rate consistent after an edit. */
