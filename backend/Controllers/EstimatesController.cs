@@ -14,39 +14,110 @@ namespace EstimateApp.Api.Controllers;
 /// </summary>
 [Route("api/estimates")]
 [Authorize]
-public class EstimatesController(AppDbContext db, EstimateTotalsService totalsService) : ApiControllerBase
+public class EstimatesController(
+    AppDbContext db,
+    EstimateTotalsService totalsService,
+    EstimateExcelExporter excelExporter,
+    EstimateExcelImporter excelImporter,
+    EstimatePdfExporter pdfExporter) : ApiControllerBase
 {
     // ------------------------------------------------------------------ list
     /// <summary>Normal estimates (templates excluded). Use template=true for templates only.</summary>
     [HttpGet]
     public async Task<ActionResult<List<EstimateListItemDto>>> List(
-        [FromQuery] int? recent, [FromQuery] bool template = false, [FromQuery] string? q = null) =>
-        Ok(await ListCore(template, recent, q));
+        [FromQuery] int? recent,
+        [FromQuery] bool template = false,
+        [FromQuery] string? q = null,
+        [FromQuery] int? personInChargeId = null,
+        [FromQuery] DateOnly? updatedFrom = null,
+        [FromQuery] DateOnly? updatedTo = null,
+        [FromQuery] decimal? minTotal = null,
+        [FromQuery] decimal? maxTotal = null,
+        [FromQuery] decimal? maxGrossProfitRate = null,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDir = null) =>
+        Ok(await ListCore(template, recent, q, personInChargeId, updatedFrom, updatedTo, minTotal, maxTotal, maxGrossProfitRate, sortBy, sortDir));
 
     [HttpGet("templates")]
     public async Task<ActionResult<List<EstimateListItemDto>>> Templates([FromQuery] string? q = null) =>
         Ok(await ListCore(true, null, q));
 
-    private async Task<List<EstimateListItemDto>> ListCore(bool template, int? recent, string? keyword)
+    private async Task<List<EstimateListItemDto>> ListCore(
+        bool template,
+        int? recent,
+        string? keyword,
+        int? personInChargeId = null,
+        DateOnly? updatedFrom = null,
+        DateOnly? updatedTo = null,
+        decimal? minTotal = null,
+        decimal? maxTotal = null,
+        decimal? maxGrossProfitRate = null,
+        string? sortBy = null,
+        string? sortDir = null)
     {
         var companyId = CurrentCompanyId;
         var query = db.Headers.AsNoTracking().Where(h => h.CompaniesId == companyId && h.IsTemplate == template);
 
         if (!string.IsNullOrWhiteSpace(keyword))
         {
-            var k = keyword.Trim();
-            query = query.Where(h =>
-                (h.Title != null && h.Title.Contains(k)) ||
-                (h.EstimateName != null && h.EstimateName.Contains(k)) ||
-                (h.EstimateNumber != null && h.EstimateNumber.Contains(k)) ||
-                (h.AddressName != null && h.AddressName.Contains(k)) ||
-                (h.PersonInCharge != null && h.PersonInCharge.Name.Contains(k)));
+            var terms = keyword.Split([' ', '\u3000'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            foreach (var k in terms)
+            {
+                query = query.Where(h =>
+                    (h.Title != null && h.Title.Contains(k)) ||
+                    (h.EstimateName != null && h.EstimateName.Contains(k)) ||
+                    (h.EstimateNumber != null && h.EstimateNumber.Contains(k)) ||
+                    (h.AddressName != null && h.AddressName.Contains(k)) ||
+                    (h.EstimateAddress != null && h.EstimateAddress.Contains(k)) ||
+                    (h.Remarks != null && h.Remarks.Contains(k)) ||
+                    (h.PersonInCharge != null && h.PersonInCharge.Name.Contains(k)) ||
+                    h.Breakdowns.Any(b =>
+                        (b.Name != null && b.Name.Contains(k)) ||
+                        b.Items.Any(i => i.Name != null && i.Name.Contains(k))));
+            }
         }
 
-        var ordered = query.OrderByDescending(h => h.UpdatedAt).ThenByDescending(h => h.Id);
-        var limited = recent is > 0 ? ordered.Take(recent.Value) : ordered;
+        if (personInChargeId.HasValue)
+        {
+            query = query.Where(h => h.PersonInChargeId == personInChargeId.Value);
+        }
 
-        var rows = await limited
+        if (updatedFrom.HasValue)
+        {
+            var fromDt = updatedFrom.Value.ToDateTime(TimeOnly.MinValue);
+            query = query.Where(h => h.UpdatedAt != null && h.UpdatedAt >= fromDt);
+        }
+
+        if (updatedTo.HasValue)
+        {
+            var toDt = updatedTo.Value.AddDays(1).ToDateTime(TimeOnly.MinValue);
+            query = query.Where(h => h.UpdatedAt != null && h.UpdatedAt < toDt);
+        }
+
+        var needsTotalFilterOrSort =
+            minTotal.HasValue ||
+            maxTotal.HasValue ||
+            maxGrossProfitRate.HasValue ||
+            sortBy is "total" or "grossProfitRate";
+
+        var asc = string.Equals(sortDir, "asc", StringComparison.OrdinalIgnoreCase);
+
+        IQueryable<EstimationHeader> baseQuery = query;
+        if (!needsTotalFilterOrSort)
+        {
+            baseQuery = sortBy switch
+            {
+                "estimateNumber" => asc
+                    ? baseQuery.OrderBy(h => h.EstimateNumber).ThenByDescending(h => h.Id)
+                    : baseQuery.OrderByDescending(h => h.EstimateNumber).ThenByDescending(h => h.Id),
+                _ => asc
+                    ? baseQuery.OrderBy(h => h.UpdatedAt).ThenBy(h => h.Id)
+                    : baseQuery.OrderByDescending(h => h.UpdatedAt).ThenByDescending(h => h.Id),
+            };
+            if (recent is > 0) baseQuery = baseQuery.Take(recent.Value);
+        }
+
+        var rows = await baseQuery
             .Select(h => new EstimateListItemDto
             {
                 Id = h.Id,
@@ -72,6 +143,25 @@ public class EstimatesController(AppDbContext db, EstimateTotalsService totalsSe
             row.GrossProfitRate = t.GrossProfitRate;
         }
 
+        if (needsTotalFilterOrSort)
+        {
+            IEnumerable<EstimateListItemDto> filtered = rows;
+            if (minTotal.HasValue) filtered = filtered.Where(r => r.Total >= minTotal.Value);
+            if (maxTotal.HasValue) filtered = filtered.Where(r => r.Total <= maxTotal.Value);
+            if (maxGrossProfitRate.HasValue) filtered = filtered.Where(r => r.GrossProfitRate < maxGrossProfitRate.Value);
+
+            filtered = sortBy switch
+            {
+                "total" => asc ? filtered.OrderBy(r => r.Total).ThenByDescending(r => r.Id) : filtered.OrderByDescending(r => r.Total).ThenByDescending(r => r.Id),
+                "grossProfitRate" => asc ? filtered.OrderBy(r => r.GrossProfitRate).ThenByDescending(r => r.Id) : filtered.OrderByDescending(r => r.GrossProfitRate).ThenByDescending(r => r.Id),
+                "estimateNumber" => asc ? filtered.OrderBy(r => r.EstimateNumber).ThenByDescending(r => r.Id) : filtered.OrderByDescending(r => r.EstimateNumber).ThenByDescending(r => r.Id),
+                _ => asc ? filtered.OrderBy(r => r.UpdatedAt).ThenBy(r => r.Id) : filtered.OrderByDescending(r => r.UpdatedAt).ThenByDescending(r => r.Id),
+            };
+
+            if (recent is > 0) filtered = filtered.Take(recent.Value);
+            rows = filtered.ToList();
+        }
+
         return rows;
     }
 
@@ -81,6 +171,103 @@ public class EstimatesController(AppDbContext db, EstimateTotalsService totalsSe
     {
         var header = await LoadHeader(id, tracked: false);
         return header is null ? NotFoundMessage("見積が見つかりません") : Ok(ToDetail(header));
+    }
+
+    // ---------------------------------------------------------- export excel
+    [HttpGet("{id:int}/excel")]
+    public async Task<IActionResult> ExportExcel(int id)
+    {
+        var header = await LoadHeader(id, tracked: false);
+        if (header is null) return NotFoundMessage("見積が見つかりません");
+
+        var detail = ToDetail(header);
+        var companyName = await db.Companies.AsNoTracking()
+            .Where(c => c.Id == header.CompaniesId)
+            .Select(c => c.Name)
+            .FirstOrDefaultAsync();
+
+        var bytes = excelExporter.Export(detail, companyName);
+
+        var rawTitle = !string.IsNullOrWhiteSpace(detail.Title) ? detail.Title : (detail.EstimateName ?? $"estimate_{id}");
+        var numPart = string.IsNullOrWhiteSpace(detail.EstimateNumber) ? "" : $"{detail.EstimateNumber}_";
+        var safeName = SanitizeFileName($"御見積書_{numPart}{rawTitle}") + ".xlsx";
+
+        return File(
+            bytes,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            safeName);
+    }
+
+    // ------------------------------------------------------------ export pdf
+    [HttpGet("{id:int}/pdf")]
+    public async Task<IActionResult> ExportPdf(int id)
+    {
+        var header = await LoadHeader(id, tracked: false);
+        if (header is null) return NotFoundMessage("見積が見つかりません");
+
+        var detail = ToDetail(header);
+        var companyName = await db.Companies.AsNoTracking()
+            .Where(c => c.Id == header.CompaniesId)
+            .Select(c => c.Name)
+            .FirstOrDefaultAsync();
+
+        var bytes = pdfExporter.Export(detail, companyName);
+
+        var rawTitle = !string.IsNullOrWhiteSpace(detail.Title) ? detail.Title : (detail.EstimateName ?? $"estimate_{id}");
+        var numPart = string.IsNullOrWhiteSpace(detail.EstimateNumber) ? "" : $"{detail.EstimateNumber}_";
+        var safeName = SanitizeFileName($"御見積書_{numPart}{rawTitle}") + ".pdf";
+
+        Response.Headers.ContentDisposition = $"inline; filename*=UTF-8''{Uri.EscapeDataString(safeName)}";
+        return File(bytes, "application/pdf");
+    }
+
+    // --------------------------------------------------------- import excel
+    [HttpGet("import-template")]
+    public IActionResult DownloadImportTemplate()
+    {
+        var bytes = excelImporter.CreateTemplate(withSampleData: true);
+        return File(
+            bytes,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "見積インポート用テンプレート.xlsx");
+    }
+
+    [HttpPost("import-excel")]
+    [RequestSizeLimit(10 * 1024 * 1024)]
+    public async Task<ActionResult<ImportExcelResultDto>> ImportExcel(IFormFile? file)
+    {
+        if (file is null || file.Length == 0)
+            return BadRequestMessage("Excel ファイルを選択してください");
+
+        if (!file.FileName.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase))
+            return BadRequestMessage(".xlsx 形式の Excel ファイルを選択してください");
+
+        var companyId = CurrentCompanyId;
+        var units = await db.Units.AsNoTracking()
+            .Where(u => u.CompaniesId == companyId)
+            .OrderBy(u => u.SortOrder)
+            .ThenBy(u => u.Id)
+            .ToListAsync();
+
+        try
+        {
+            await using var stream = file.OpenReadStream();
+            var result = excelImporter.Parse(stream, file.FileName, units);
+            if (result.Items.Count == 0)
+                return BadRequestMessage("取り込める明細行が見つかりませんでした");
+            return Ok(result);
+        }
+        catch (Exception)
+        {
+            return BadRequestMessage("Excel ファイルの読み込みに失敗しました。破損していない .xlsx ファイルか確認してください");
+        }
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var cleaned = new string(name.Select(ch => invalid.Contains(ch) ? '_' : ch).ToArray()).Trim();
+        return string.IsNullOrEmpty(cleaned) ? "御見積書" : cleaned;
     }
 
     // ---------------------------------------------------------------- create
@@ -238,7 +425,9 @@ public class EstimatesController(AppDbContext db, EstimateTotalsService totalsSe
 
         var breakdowns = MatchedBreakdowns(query);
         var figures = await db.ItemsDeleted.AsNoTracking()
-            .Join(breakdowns, i => i.BreakdownsId, b => b.Id, (i, b) => new
+            // 子を持つ行はラベル項目 (金額は子の合算) なので、末端の行だけを集計する
+            .Join(breakdowns.Where(b => !breakdowns.Any(c => c.ParentId == b.Id)),
+                i => i.BreakdownsId, b => b.Id, (i, b) => new
             {
                 HeaderId = b.HeadersId,
                 i.Amount,
@@ -622,9 +811,17 @@ public class EstimatesController(AppDbContext db, EstimateTotalsService totalsSe
                 .Select(t => t.Name!)
                 .ToListAsync();
             var existingSet = existing.ToHashSet(StringComparer.Ordinal);
+            var nextOrder = (await db.ConstructionTypes
+                .Where(t => t.CompaniesId == companyId)
+                .MaxAsync(t => (int?)t.SortOrder) ?? 0) + 1;
             foreach (var name in typeNames.Where(n => !existingSet.Contains(n)))
             {
-                db.ConstructionTypes.Add(new ConstructionType { CompaniesId = companyId, Name = Truncate(name, 100) });
+                db.ConstructionTypes.Add(new ConstructionType
+                {
+                    CompaniesId = companyId,
+                    Name = Truncate(name, 100),
+                    SortOrder = nextOrder++,
+                });
             }
         }
 
@@ -635,9 +832,17 @@ public class EstimatesController(AppDbContext db, EstimateTotalsService totalsSe
                 .Select(s => s.Name!)
                 .ToListAsync();
             var existingSet = existing.ToHashSet(StringComparer.Ordinal);
+            var nextOrder = (await db.ConstructionSites
+                .Where(s => s.CompaniesId == companyId)
+                .MaxAsync(s => (int?)s.SortOrder) ?? 0) + 1;
             foreach (var name in siteNames.Where(n => !existingSet.Contains(n)))
             {
-                db.ConstructionSites.Add(new ConstructionSite { CompaniesId = companyId, Name = Truncate(name, 100) });
+                db.ConstructionSites.Add(new ConstructionSite
+                {
+                    CompaniesId = companyId,
+                    Name = Truncate(name, 100),
+                    SortOrder = nextOrder++,
+                });
             }
         }
     }
@@ -772,6 +977,19 @@ public class EstimatesController(AppDbContext db, EstimateTotalsService totalsSe
             breakdown.Parent = parent;
         }
 
+        // 子を持つ行はラベル項目: 自身の数量・単価は持たない (金額は子の合算で、集計にも使わない)
+        foreach (var labelItem in entries
+                     .Select(e => e.Breakdown.Parent)
+                     .OfType<EstimationBreakdown>()
+                     .Distinct()
+                     .SelectMany(p => p.Items))
+        {
+            labelItem.Amount = null;
+            labelItem.BasicUnitPrice = null;
+            labelItem.EstimatedUnitPrice = null;
+            labelItem.PlannedGrossProfitRate = null;
+        }
+
         foreach (var (_, breakdown) in entries)
         {
             var steps = 0;
@@ -863,10 +1081,29 @@ public class EstimatesController(AppDbContext db, EstimateTotalsService totalsSe
         var ids = h.Breakdowns.Select(b => b.Id).ToHashSet();
         var childrenOf = h.Breakdowns.ToLookup(b => b.ParentId is { } p && ids.Contains(p) ? p : (int?)null);
 
+        // 子を持つ行はラベル項目: 原価・見積金額は子 (末端) の合算。自身の数量・単価は集計に使わない。
+        var rollups = new Dictionary<int, (decimal Cost, decimal Estimated)>();
+        (decimal Cost, decimal Estimated) Rollup(EstimationBreakdown node)
+        {
+            if (rollups.TryGetValue(node.Id, out var cached))
+            {
+                return cached;
+            }
+
+            var children = childrenOf[node.Id].ToList();
+            var result = children.Count == 0
+                ? (node.Items.Sum(i => EstimateCalculator.CostAmount(i.Amount, i.BasicUnitPrice)),
+                    node.Items.Sum(i => EstimateCalculator.EstimatedAmount(i.Amount, i.EstimatedUnitPrice)))
+                : (children.Sum(c => Rollup(c).Cost), children.Sum(c => Rollup(c).Estimated));
+            rollups[node.Id] = result;
+            return result;
+        }
+
         var lines = new List<EstimateLineDto>();
         void Visit(EstimationBreakdown node)
         {
-            lines.Add(ToLine(node));
+            var rollup = Rollup(node);
+            lines.Add(ToLine(node, rollup.Cost, rollup.Estimated));
             foreach (var child in Ordered(childrenOf[node.Id]))
             {
                 Visit(child);
@@ -879,12 +1116,13 @@ public class EstimatesController(AppDbContext db, EstimateTotalsService totalsSe
             Visit(root);
         }
 
-        decimal SubtreeAmount(EstimationBreakdown node) =>
-            node.Items.Sum(i => EstimateCalculator.EstimatedAmount(i.Amount, i.EstimatedUnitPrice))
-            + childrenOf[node.Id].Sum(SubtreeAmount);
+        decimal SubtreeAmount(EstimationBreakdown node) => Rollup(node).Estimated;
 
         var totals = EstimateCalculator.Calculate(
-            h.Breakdowns.SelectMany(b => b.Items).Select(EstimateCalculator.ToFigures));
+            h.Breakdowns
+                .Where(b => !childrenOf[b.Id].Any())
+                .SelectMany(b => b.Items)
+                .Select(EstimateCalculator.ToFigures));
 
         return new EstimateDetailDto
         {
@@ -929,7 +1167,9 @@ public class EstimatesController(AppDbContext db, EstimateTotalsService totalsSe
     private static IEnumerable<EstimationBreakdown> Ordered(IEnumerable<EstimationBreakdown> source) =>
         source.OrderBy(b => b.SortOrder ?? 0).ThenBy(b => b.Id);
 
-    private static EstimateLineDto ToLine(EstimationBreakdown b)
+    /// <param name="costAmount">原価 (ラベル項目は子の合算)</param>
+    /// <param name="estimatedAmount">見積金額 (ラベル項目は子の合算)</param>
+    private static EstimateLineDto ToLine(EstimationBreakdown b, decimal costAmount, decimal estimatedAmount)
     {
         var item = b.Items.OrderBy(i => i.Id).FirstOrDefault();
         return new EstimateLineDto
@@ -953,8 +1193,8 @@ public class EstimatesController(AppDbContext db, EstimateTotalsService totalsSe
             IsStatutoryWelfareExpenses = item?.IsStatutoryWelfareExpenses ?? false,
             IsTaxExempt = item?.IsTaxExempt ?? false,
             TaxRate = item?.TaxRate ?? 0,
-            CostAmount = item is null ? 0 : EstimateCalculator.CostAmount(item.Amount, item.BasicUnitPrice),
-            EstimatedAmount = item is null ? 0 : EstimateCalculator.EstimatedAmount(item.Amount, item.EstimatedUnitPrice),
+            CostAmount = costAmount,
+            EstimatedAmount = estimatedAmount,
         };
     }
 

@@ -12,6 +12,9 @@ builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection")));
 
 builder.Services.AddScoped<EstimateTotalsService>();
+builder.Services.AddSingleton<EstimateExcelExporter>();
+builder.Services.AddSingleton<EstimateExcelImporter>();
+builder.Services.AddSingleton<EstimatePdfExporter>();
 builder.Services.AddSingleton<TokenService>();
 
 // ---- JWT ------------------------------------------------------------------
@@ -72,6 +75,7 @@ using (var scope = app.Services.CreateScope())
     }
 
     await db.Database.EnsureCreatedAsync();
+    await SchemaUpgrade.EnsureAsync(db);
     await SeedData.EnsureSeededAsync(db);
 }
 

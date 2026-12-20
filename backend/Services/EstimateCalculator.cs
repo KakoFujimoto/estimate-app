@@ -61,10 +61,14 @@ public static class EstimateCalculator
         return (int)RoundYen(basicUnitPrice.Value / (1 - plannedRate.Value));
     }
 
-    /// <summary>Tax is computed once per tax rate on the sum of taxable lines (floor).</summary>
+    /// <summary>
+    /// Tax is computed once per tax rate on the sum of taxable lines (floor).
+    /// Negative discount lines are automatically prorated across positive lines by tax rate.
+    /// </summary>
     public static EstimateTotals Calculate(IEnumerable<LineFigures> lines)
     {
         decimal cost = 0, subtotal = 0, welfare = 0;
+        decimal positiveTotal = 0, discountTotal = 0;
         var taxableByRate = new Dictionary<decimal, decimal>();
 
         foreach (var line in lines)
@@ -77,13 +81,28 @@ public static class EstimateCalculator
                 welfare += amount;
             }
 
-            if (!line.IsTaxExempt)
+            if (amount < 0)
             {
-                taxableByRate[line.TaxRate] = taxableByRate.GetValueOrDefault(line.TaxRate) + amount;
+                discountTotal += amount;
+            }
+            else
+            {
+                positiveTotal += amount;
+                if (!line.IsTaxExempt)
+                {
+                    taxableByRate[line.TaxRate] = taxableByRate.GetValueOrDefault(line.TaxRate) + amount;
+                }
             }
         }
 
-        var tax = taxableByRate.Sum(kv => Math.Floor(kv.Value * kv.Key / 100));
+        var tax = taxableByRate.Sum(kv =>
+        {
+            var allocatedDiscount = discountTotal < 0 && positiveTotal > 0
+                ? discountTotal * (kv.Value / positiveTotal)
+                : 0m;
+            var adjusted = Math.Max(0m, kv.Value + allocatedDiscount);
+            return Math.Floor(adjusted * kv.Key / 100m);
+        });
         return new EstimateTotals(cost, subtotal, tax, subtotal + tax, welfare, GrossProfitRate(cost, subtotal));
     }
 
@@ -104,6 +123,8 @@ public class EstimateTotalsService(AppDbContext db)
         var rows = await db.Items
             .AsNoTracking()
             .Where(i => headerIds.Contains(i.Breakdown.HeadersId))
+            // 子を持つ行はラベル項目 (金額は子の合算) なので、末端の行だけを集計する
+            .Where(i => !db.Breakdowns.Any(c => c.ParentId == i.BreakdownsId))
             .Select(i => new
             {
                 HeaderId = i.Breakdown.HeadersId,
