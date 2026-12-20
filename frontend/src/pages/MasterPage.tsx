@@ -3,7 +3,7 @@ import type { FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { estimateApi, masterApi } from "../api/endpoints";
 import { useAuth } from "../auth/AuthContext";
-import { PencilIcon } from "../components/icons";
+import { GripIcon, PencilIcon } from "../components/icons";
 import { Screen } from "../components/Screen";
 import { Alert, Badge, Button, Card, EmptyRow, Field, Spinner, TabBar, Td, Th, errMsg } from "../components/ui";
 import { rowsFromDetail, rowsToInput } from "../lib/estimateTree";
@@ -123,7 +123,7 @@ function ImageSlot({
               <polyline points="21 15 16 10 5 21" />
             </svg>
             <span className="text-xs">{hint}</span>
-            <span className="mt-1 text-xs opacity-50">PNG / JPG / SVG</span>
+            <span className="mt-1 text-xs">PNG / JPG / SVG</span>
           </>
         )}
       </div>
@@ -185,7 +185,7 @@ function CompanyTab({ isAdmin, setError, setNotice }: TabProps) {
   );
 
   return (
-    <form onSubmit={submit} className="max-w-2xl rounded-xl border border-border bg-surface p-6">
+    <form onSubmit={submit} className="mx-auto max-w-3xl rounded-xl border border-border bg-surface p-6">
       <h2 className="mb-6 text-sm font-semibold text-text">自社情報</h2>
       <div className="flex flex-col gap-5">
         {input("名称", "name", 50)}
@@ -296,7 +296,7 @@ function EmployeesTab({ isAdmin, setError, setNotice, selfId }: TabProps & { sel
           </thead>
           <tbody>
             {rows.map((u) => (
-              <tr key={u.id}>
+              <tr key={u.id} className="odd:bg-surface even:bg-bg">
                 <Td>
                   <div className="flex items-center gap-3">
                     <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-semibold text-white">
@@ -562,7 +562,7 @@ function TemplatesTab({ isAdmin, setError, setNotice }: TabProps) {
         </thead>
         <tbody>
           {rows.map((t) => (
-            <tr key={t.id}>
+            <tr key={t.id} className="odd:bg-surface even:bg-bg">
               <Td>
                 <input
                   value={drafts[t.id] ?? tplName(t)}
@@ -629,6 +629,7 @@ function NamedMasterTab({
   createRow,
   updateRow,
   deleteRow,
+  reorderRows,
 }: TabProps & {
   title: string;
   description: string;
@@ -638,10 +639,15 @@ function NamedMasterTab({
   createRow: (name: string) => Promise<unknown>;
   updateRow: (id: number, name: string) => Promise<unknown>;
   deleteRow: (id: number) => Promise<unknown>;
+  /** 並び順の保存。先頭から順に全 id を渡す */
+  reorderRows: (ids: number[]) => Promise<unknown>;
 }) {
   const [rows, setRows] = useState<NamedMaster[] | null>(null);
   const [name, setName] = useState("");
   const [editing, setEditing] = useState<{ id: number; name: string } | null>(null);
+  const [reordering, setReordering] = useState(false);
+  const [dragId, setDragId] = useState<number | null>(null);
+  const [overId, setOverId] = useState<number | null>(null);
 
   const load = useCallback(
     () => loadRows().then(setRows).catch((e) => setError(errMsg(e))),
@@ -653,6 +659,39 @@ function NamedMasterTab({
   const run = useRunner(setError, setNotice, load);
 
   if (!rows) return <Spinner />;
+
+  // 並び替えは管理者のみ。名称編集中・保存中は行がずれないよう無効化する
+  const canReorder = isAdmin && !editing && !reordering;
+
+  /** 画面を先に並べ替え、サーバへ保存する。失敗時はサーバの並びに戻す */
+  const applyOrder = async (next: NamedMaster[]) => {
+    setRows(next);
+    setReordering(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await reorderRows(next.map((r) => r.id));
+    } catch (e) {
+      setError(errMsg(e));
+      await load();
+    } finally {
+      setReordering(false);
+    }
+  };
+
+  const move = (from: number, to: number) => {
+    if (!canReorder || from === to || from < 0 || to < 0 || from >= rows.length || to >= rows.length) return;
+    const next = [...rows];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    void applyOrder(next);
+  };
+
+  const endDrag = () => {
+    setDragId(null);
+    setOverId(null);
+  };
+
   return (
     <Card title={title} description={description} flush>
       {isAdmin && (
@@ -679,15 +718,82 @@ function NamedMasterTab({
       <table className="w-full text-sm">
         <thead>
           <tr>
-            <Th className="w-20">ID</Th>
+            <Th className={isAdmin ? "w-44" : "w-24"}>並び順</Th>
             <Th>名称</Th>
             {isAdmin && <Th />}
           </tr>
         </thead>
         <tbody>
-          {rows.map((u) => (
-            <tr key={u.id}>
-              <Td className="font-mono text-xs text-muted">{u.id}</Td>
+          {rows.map((u, i) => (
+            <tr
+              key={u.id}
+              draggable={canReorder}
+              onDragStart={(e) => {
+                setDragId(u.id);
+                e.dataTransfer.effectAllowed = "move";
+                e.dataTransfer.setData("text/plain", String(u.id));
+              }}
+              onDragOver={(e) => {
+                if (dragId === null) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "move";
+                if (overId !== u.id) setOverId(u.id);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const from = rows.findIndex((r) => r.id === dragId);
+                endDrag();
+                move(from, i);
+              }}
+              onDragEnd={endDrag}
+              className={`${dragId === u.id ? "opacity-40" : ""} ${
+                dragId !== null && overId === u.id && dragId !== u.id
+                  ? "bg-accent-light"
+                  : "odd:bg-surface even:bg-bg"
+              }`}
+            >
+              <Td className="font-mono text-xs text-text-secondary">
+                <div className="flex items-center gap-2">
+                  {isAdmin && (
+                    <span
+                      className={`inline-flex ${canReorder ? "cursor-grab active:cursor-grabbing" : "opacity-40"}`}
+                      title={canReorder ? "ドラッグして並び替え" : undefined}
+                      aria-hidden="true"
+                    >
+                      <GripIcon />
+                    </span>
+                  )}
+                  <span className="inline-block w-6 text-right tabular-nums">{i + 1}</span>
+                  {isAdmin && (
+                    <div className="ml-1 inline-flex overflow-hidden rounded border border-border bg-surface">
+                      <button
+                        type="button"
+                        disabled={!canReorder || i === 0}
+                        onClick={() => move(i, i - 1)}
+                        title="上へ移動"
+                        aria-label={`${u.name}を上へ移動`}
+                        className="flex h-7 w-7 items-center justify-center text-text-secondary transition-colors hover:bg-bg hover:text-text disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-text-secondary"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M4 10l4-4 4 4" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canReorder || i === rows.length - 1}
+                        onClick={() => move(i, i + 1)}
+                        title="下へ移動"
+                        aria-label={`${u.name}を下へ移動`}
+                        className="flex h-7 w-7 items-center justify-center border-l border-border text-text-secondary transition-colors hover:bg-bg hover:text-text disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-text-secondary"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M4 6l4 4 4-4" />
+                        </svg>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </Td>
               <Td>
                 {editing?.id === u.id ? (
                   <input
@@ -740,7 +846,7 @@ function NamedMasterTab({
               )}
             </tr>
           ))}
-          {rows.length === 0 && <EmptyRow colSpan={3} title={emptyTitle} />}
+          {rows.length === 0 && <EmptyRow colSpan={isAdmin ? 3 : 2} title={emptyTitle} />}
         </tbody>
       </table>
     </Card>
@@ -759,6 +865,7 @@ function UnitsTab(props: TabProps) {
       createRow={(name) => masterApi.createUnit({ name })}
       updateRow={(id, name) => masterApi.updateUnit(id, { name })}
       deleteRow={masterApi.deleteUnit}
+      reorderRows={masterApi.reorderUnits}
     />
   );
 }
@@ -775,6 +882,7 @@ function ConstructionTypesTab(props: TabProps) {
       createRow={(name) => masterApi.createConstructionType({ name })}
       updateRow={(id, name) => masterApi.updateConstructionType(id, { name })}
       deleteRow={masterApi.deleteConstructionType}
+      reorderRows={masterApi.reorderConstructionTypes}
     />
   );
 }
@@ -791,6 +899,7 @@ function ConstructionSitesTab(props: TabProps) {
       createRow={(name) => masterApi.createConstructionSite({ name })}
       updateRow={(id, name) => masterApi.updateConstructionSite(id, { name })}
       deleteRow={masterApi.deleteConstructionSite}
+      reorderRows={masterApi.reorderConstructionSites}
     />
   );
 }
