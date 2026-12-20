@@ -1,7 +1,9 @@
 const yen = new Intl.NumberFormat("ja-JP", { maximumFractionDigits: 0 });
 
-export const formatYen = (n: number | null | undefined) =>
-  n === null || n === undefined ? "-" : `¥${yen.format(n)}`;
+export const formatYen = (n: number | null | undefined) => {
+  if (n === null || n === undefined) return "-";
+  return n < 0 ? `-¥${yen.format(Math.abs(n))}` : `¥${yen.format(n)}`;
+};
 
 export const formatNumber = (n: number | null | undefined) =>
   n === null || n === undefined ? "-" : yen.format(n);
@@ -47,3 +49,22 @@ export const toNumOrNull = (s: string): number | null => {
   const n = Number(s);
   return Number.isFinite(n) ? n : null;
 };
+
+/**
+ * 粗利率 (%) の段階表示。赤/緑の色覚差で区別できなくならないよう、
+ * 色は青(高)/橙(低) の組み合わせにし、色だけに頼らず記号 (▲ ● ▼) も付ける。
+ */
+export function marginTone(pct: number): {
+  color: string;
+  colorOnDark: string;
+  mark: string;
+  label: string;
+} {
+  if (pct >= 50) {
+    return { color: "var(--color-margin-high)", colorOnDark: "#7DD3FC", mark: "▲", label: "粗利率が高い (50%以上)" };
+  }
+  if (pct >= 45) {
+    return { color: "var(--color-text)", colorOnDark: "#FFFFFF", mark: "●", label: "粗利率は標準 (45%以上50%未満)" };
+  }
+  return { color: "var(--color-margin-low)", colorOnDark: "#FDBA74", mark: "▼", label: "粗利率が低い (45%未満)" };
+}

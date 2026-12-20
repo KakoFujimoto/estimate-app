@@ -45,16 +45,22 @@ export interface CompanyDto {
 export interface UnitDto {
   id: number;
   name: string | null;
+  /** 表示順 (1 始まり) */
+  sortOrder: number;
 }
 
 export interface ConstructionTypeDto {
   id: number;
   name: string | null;
+  /** 表示順 (1 始まり) */
+  sortOrder: number;
 }
 
 export interface ConstructionSiteDto {
   id: number;
   name: string | null;
+  /** 表示順 (1 始まり) */
+  sortOrder: number;
 }
 
 export interface UserDto {
@@ -208,54 +214,25 @@ export interface EstimateCopyRequest {
   asTemplate: boolean;
 }
 
-// ---- Parent estimate bindings ---------------------------------------------
-export interface BindingChildDto {
-  id: number;
-  childHeaderId: number;
-  sortOrder: number;
-  title: string | null;
-  estimateNumber: string | null;
-  estimateName: string | null;
-  subtotal: number;
-  taxAmount: number;
-  total: number;
+export interface ImportedEstimateLineDto {
+  clientKey: number;
+  parentClientKey: number | null;
+  name: string;
+  constructionType: string;
+  constructionSite: string;
+  summary: string;
+  memo1: string;
+  amount: string;
+  unitId: number | null;
+  unitName: string;
+  basicUnitPrice: string;
+  estimatedUnitPrice: string;
+  taxRate: number;
+  isTaxExempt: boolean;
 }
 
-export interface BindingListItemDto {
-  id: number;
-  title: string;
-  bindingNumber: string | null;
-  parentHeaderId: number;
-  parentHeaderTitle: string | null;
-  issueDate: string | null;
-  dateOfExpiry: string | null;
-  childCount: number;
-  updatedAt: string | null;
-  subtotal: number;
-  taxAmount: number;
-  total: number;
-}
-
-export interface BindingDetailDto extends BindingListItemDto {
-  companiesId: number;
-  remarks: string | null;
-  createdAt: string | null;
-  createdBy: number | null;
-  updatedBy: number | null;
-  children: BindingChildDto[];
-}
-
-export interface BindingChildInputDto {
-  childHeaderId: number | null;
-  sortOrder?: number | null;
-}
-
-export interface BindingWriteDto {
-  title: string;
-  bindingNumber: string | null;
-  parentHeaderId: number | null;
-  issueDate: string | null;
-  dateOfExpiry: string | null;
-  remarks: string | null;
-  children: BindingChildInputDto[];
+export interface ImportExcelResultDto {
+  suggestedTitle: string;
+  items: ImportedEstimateLineDto[];
+  warnings: string[];
 }

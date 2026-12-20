@@ -1,4 +1,5 @@
 import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { BackIcon } from "./icons";
 
 type Variant = "primary" | "accent" | "outline" | "ghost" | "danger";
 
@@ -24,6 +25,16 @@ export function Button({
         small ? "px-3 py-1.5 text-xs" : "px-4 py-2.5 text-sm"
       } ${variants[variant]} ${className}`}
     />
+  );
+}
+
+/** 「← ホーム」等の戻る操作。文字だけだと押せると分からないため枠付きボタンにする */
+export function BackButton({ label, onClick, className = "" }: { label: string; onClick: () => void; className?: string }) {
+  return (
+    <Button type="button" small variant="outline" onClick={onClick} className={className}>
+      <BackIcon />
+      {label}
+    </Button>
   );
 }
 
@@ -102,28 +113,27 @@ export function Badge({ children, tone = "primary" }: { children: ReactNode; ton
   return <span className={`inline-block rounded-full px-2 py-0.5 text-xs font-medium ${cls}`}>{children}</span>;
 }
 
-/** Figma のタブ: 白帯 + 下線 (primary) */
+/** タブ: 白帯。選択中のタブは背景色 (primary) を反転して示す */
 export function TabBar<T extends string>({
   tabs,
   value,
   onChange,
-  maxWidth = "max-w-5xl",
 }: {
   tabs: { key: T; label: string }[];
   value: T;
   onChange: (k: T) => void;
-  maxWidth?: string;
 }) {
   return (
     <div className="border-b border-border bg-surface">
-      <div className={`mx-auto flex overflow-x-auto px-6 ${maxWidth}`}>
+      <div className="flex w-full overflow-x-auto px-6">
         {tabs.map((t) => (
           <button
             key={t.key}
             type="button"
+            aria-current={value === t.key ? "page" : undefined}
             onClick={() => onChange(t.key)}
-            className={`whitespace-nowrap border-b-2 px-5 py-3.5 text-sm font-medium ${
-              value === t.key ? "border-primary text-primary" : "border-transparent text-muted"
+            className={`whitespace-nowrap px-5 py-3.5 text-sm font-medium transition-colors ${
+              value === t.key ? "bg-primary text-white" : "text-text-secondary hover:bg-bg hover:text-text"
             }`}
           >
             {t.label}

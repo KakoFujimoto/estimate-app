@@ -42,7 +42,7 @@ export default function LoginPage() {
             <br />
             もっとスマートに。
           </p>
-          <p className="text-[0.9rem] leading-[1.8] text-white/55">クラウド見積管理システム</p>
+          <p className="text-[0.9rem] leading-[1.8] text-white/80">クラウド見積管理システム</p>
         </div>
         <div />
       </div>
